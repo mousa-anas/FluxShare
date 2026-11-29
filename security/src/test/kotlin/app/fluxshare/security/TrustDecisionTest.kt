@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -81,8 +82,12 @@ class TrustDecisionTest {
                 assertTrue(serverTrust.trustedPeers().isEmpty())
 
                 // The accepting side must not be able to read application data.
+                // It aborts without a TLS close_notify, so the client must see a
+                // truncated stream rather than a clean end of file.
                 val clientSession = clientResult.getOrFail()
-                assertEquals(-1, withTimeout(5_000) { clientSession.read(ByteArray(8)) })
+                assertFailsWith<FluxShareError.PeerUnavailable> {
+                    withTimeout(5_000) { clientSession.read(ByteArray(8)) }
+                }
                 clientSession.close()
             }
         }

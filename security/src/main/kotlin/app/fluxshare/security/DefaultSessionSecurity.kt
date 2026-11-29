@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
@@ -52,6 +53,10 @@ import javax.net.ssl.X509ExtendedTrustManager
  * called.
  * @param handshakeTimeoutMillis upper bound for the TLS handshake; on expiry
  * the underlying session is closed.
+ * @param pairingTimeoutMillis upper bound for one [confirmPairing] prompt; on
+ * expiry the prompt is cancelled and the session fails closed.
+ * @param protocols TLS protocol versions to offer, intersected with what the
+ * engine supports. Tests use it to pin TLS 1.2 or TLS 1.3.
  */
 class DefaultSessionSecurity(
     private val identity: DeviceIdentity,
@@ -61,13 +66,25 @@ class DefaultSessionSecurity(
     private val promptLimiter: PairingPromptLimiter = PairingPromptLimiter(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sslContext: SSLContext = createSslContext(identity),
+    private val pairingTimeoutMillis: Long = DEFAULT_PAIRING_TIMEOUT_MILLIS,
+    internal val protocols: List<String> = TlsPolicy.PROTOCOLS,
 ) : SessionSecurity {
 
     init {
         require(handshakeTimeoutMillis > 0) {
             "handshakeTimeoutMillis must be positive, was $handshakeTimeoutMillis"
         }
+        require(pairingTimeoutMillis > 0) {
+            "pairingTimeoutMillis must be positive, was $pairingTimeoutMillis"
+        }
     }
+
+    /**
+     * One unknown peer may be prompted at a time. A second one is refused
+     * without waiting and without consuming a prompt-rate-limit slot, so a
+     * flood of connections cannot queue prompts or starve the real one.
+     */
+    private val promptPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override suspend fun secure(
         session: TransportSession,
@@ -83,40 +100,47 @@ class DefaultSessionSecurity(
         clientMode: Boolean,
         expectedRemoteDeviceId: DeviceId?,
     ): FluxShareResult<SecureSession> {
-        val engine = sslContext.createSSLEngine().also { engine ->
-            configure(engine, clientMode)
-        }
-        val channel = TlsChannel(session, engine, ioDispatcher)
+        return try {
+            val engine = sslContext.createSSLEngine()
+            if (!configure(engine, clientMode)) {
+                // No protocol or suite survived the intersection: never fall
+                // back to the engine defaults, which would be weaker.
+                closeQuietly(session)
+                return FluxShareResult.Failure(FluxShareError.SecurityFailure)
+            }
+            val channel = TlsChannel(session, engine, ioDispatcher)
 
-        val certificate = try {
-            handshakeWithTimeout(session, channel)
+            val certificate = handshakeWithTimeout(session, channel)
+            val remoteDeviceId = authenticate(certificate, expectedRemoteDeviceId)
+
+            FluxShareResult.Success(
+                TlsSecureSession(channel, session.endpoint, remoteDeviceId),
+            )
         } catch (e: CancellationException) {
-            runCatching { session.close() }
+            try {
+                session.close()
+            } catch (_: Exception) {
+                // Cancellation wins; closing is best effort.
+            }
             throw e
         } catch (e: FluxShareError) {
-            runCatching { session.close() }
-            return FluxShareResult.Failure(e)
+            closeQuietly(session)
+            FluxShareResult.Failure(e)
         } catch (e: Exception) {
-            runCatching { session.close() }
-            return FluxShareResult.Failure(FluxShareError.SecurityFailure)
+            closeQuietly(session)
+            FluxShareResult.Failure(FluxShareError.SecurityFailure)
         }
+    }
 
-        val remoteDeviceId = try {
-            authenticate(certificate, expectedRemoteDeviceId)
+    /** Closes [session], rethrowing cancellation instead of swallowing it. */
+    private suspend fun closeQuietly(session: TransportSession) {
+        try {
+            session.close()
         } catch (e: CancellationException) {
-            runCatching { session.close() }
             throw e
-        } catch (e: FluxShareError) {
-            runCatching { session.close() }
-            return FluxShareResult.Failure(e)
-        } catch (e: Exception) {
-            runCatching { session.close() }
-            return FluxShareResult.Failure(FluxShareError.SecurityFailure)
+        } catch (_: Exception) {
+            // Closing is best effort; the original failure is what matters.
         }
-
-        return FluxShareResult.Success(
-            TlsSecureSession(channel, session.endpoint, remoteDeviceId),
-        )
     }
 
     /**
@@ -145,11 +169,22 @@ class DefaultSessionSecurity(
             )
 
             else -> {
-                if (!promptLimiter.tryAcquire()) throw FluxShareError.SecurityFailure
-                val code = PairingCode.derive(identity.fingerprint, fingerprint)
-                val accepted = confirmPairing(remoteDeviceId, code)
-                if (!accepted) throw FluxShareError.SecurityFailure
-                trustStore.trust(remoteDeviceId, fingerprint)
+                // Refuse a second concurrent unknown peer before touching the
+                // rate limiter, so it cannot consume a prompt slot.
+                if (!promptPending.compareAndSet(false, true)) {
+                    throw FluxShareError.SecurityFailure
+                }
+                try {
+                    if (!promptLimiter.tryAcquire()) throw FluxShareError.SecurityFailure
+                    val code = PairingCode.derive(identity.fingerprint, fingerprint)
+                    val accepted = withTimeoutOrNull(pairingTimeoutMillis) {
+                        confirmPairing(remoteDeviceId, code)
+                    } ?: throw FluxShareError.SecurityFailure
+                    if (!accepted) throw FluxShareError.SecurityFailure
+                    trustStore.trust(remoteDeviceId, fingerprint)
+                } finally {
+                    promptPending.set(false)
+                }
             }
         }
         return remoteDeviceId
@@ -167,6 +202,8 @@ class DefaultSessionSecurity(
         }
         try {
             channel.handshake()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw FluxShareError.SecurityFailure
         } finally {
@@ -174,25 +211,29 @@ class DefaultSessionSecurity(
         }
     }
 
-    private fun configure(engine: SSLEngine, clientMode: Boolean) {
+    /** @return false when no allowed protocol or cipher suite remains. */
+    private fun configure(engine: SSLEngine, clientMode: Boolean): Boolean {
         engine.useClientMode = clientMode
         val parameters = engine.sslParameters
-        parameters.protocols = TlsPolicy.PROTOCOLS.intersect(engine.supportedProtocols.toSet())
-            .ifEmpty { TlsPolicy.PROTOCOLS.toSet() }
-            .toTypedArray()
-        parameters.cipherSuites =
-            TlsPolicy.CIPHER_SUITES.intersect(engine.supportedCipherSuites.toSet())
-                .ifEmpty { TlsPolicy.CIPHER_SUITES.toSet() }
-                .toTypedArray()
+        val supportedProtocols = engine.supportedProtocols.toSet()
+        val supportedSuites = engine.supportedCipherSuites.toSet()
+        val allowedProtocols = protocols.filter { it in supportedProtocols }
+        val suites = TlsPolicy.CIPHER_SUITES.filter { it in supportedSuites }
+        if (allowedProtocols.isEmpty() || suites.isEmpty()) return false
+        parameters.protocols = allowedProtocols.toTypedArray()
+        parameters.cipherSuites = suites.toTypedArray()
         parameters.needClientAuth = !clientMode
         parameters.useCipherSuitesOrder = true
         // Identity is the pinned certificate, not a hostname.
         parameters.endpointIdentificationAlgorithm = null
         engine.sslParameters = parameters
+        return true
     }
 
     companion object {
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS: Long = 15_000
+
+        const val DEFAULT_PAIRING_TIMEOUT_MILLIS: Long = 120_000
 
         /**
          * Builds the SSL context for one identity.

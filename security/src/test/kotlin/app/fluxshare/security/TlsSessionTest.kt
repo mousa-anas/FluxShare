@@ -9,12 +9,16 @@ import app.fluxshare.protocol.FluxFrame
 import app.fluxshare.protocol.FluxFrameStream
 import app.fluxshare.transport.TransportEndpoint
 import app.fluxshare.transport.tcp.TcpTransport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.nio.charset.StandardCharsets
+import javax.net.ssl.SSLContext
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -267,6 +271,214 @@ class TlsSessionTest {
             } finally {
                 listener.close()
             }
+        }
+    }
+
+    @Test
+    fun `a cut wire without close_notify throws and delivers no data`() = runBlocking {
+        withTimeout(30_000) {
+            val sessions = establish(testIdentity("eof-client"), testIdentity("eof-server"))
+            val buffer = ByteArray(16)
+            // runCatching keeps a failing child from cancelling the test scope
+            // before await() can observe the failure.
+            val pending = async(Dispatchers.Default) {
+                runCatching { sessions.server.read(buffer) }
+            }
+            delay(200)
+
+            // Cutting at a record boundary must not look like a clean close.
+            sessions.wire.severClientToServer()
+
+            assertTrue(
+                pending.await().exceptionOrNull() is FluxShareError.PeerUnavailable,
+                "A transport EOF without close_notify must be reported as PeerUnavailable",
+            )
+            assertTrue(buffer.all { it == 0.toByte() }, "No plaintext may be delivered")
+
+            sessions.client.close()
+            sessions.server.close()
+        }
+    }
+
+    @Test
+    fun `tls 1_2 only peers negotiate an allowed suite`() = runBlocking {
+        withTimeout(30_000) {
+            val clientIdentity = testIdentity("tls12-client")
+            val serverIdentity = testIdentity("tls12-server")
+            val clientSecurity = DefaultSessionSecurity(
+                clientIdentity,
+                InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
+                { _, _ -> true },
+                protocols = listOf("TLSv1.2"),
+            )
+            val serverSecurity = DefaultSessionSecurity(
+                serverIdentity,
+                InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
+                { _, _ -> true },
+                protocols = listOf("TLSv1.2"),
+            )
+
+            val sessions = establish(
+                clientIdentity,
+                serverIdentity,
+                clientSecurity = clientSecurity,
+                serverSecurity = serverSecurity,
+            )
+            val client = sessions.client as TlsSecureSession
+            val server = sessions.server as TlsSecureSession
+
+            assertEquals("TLSv1.2", client.negotiatedProtocol)
+            assertEquals("TLSv1.2", server.negotiatedProtocol)
+            assertTrue(
+                client.negotiatedCipherSuite in TlsPolicy.AEAD_CIPHER_SUITES,
+                "Unexpected suite ${client.negotiatedCipherSuite}",
+            )
+            assertTrue(
+                server.negotiatedCipherSuite in TlsPolicy.AEAD_CIPHER_SUITES,
+                "Unexpected suite ${server.negotiatedCipherSuite}",
+            )
+
+            sessions.client.close()
+            sessions.server.close()
+        }
+    }
+
+    @Test
+    fun `incompatible protocol versions fail cleanly`() = runBlocking {
+        withTimeout(30_000) {
+            val clientIdentity = testIdentity("tls13-client")
+            val serverIdentity = testIdentity("tls12-only-server")
+            val clientSecurity = DefaultSessionSecurity(
+                clientIdentity,
+                InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
+                { _, _ -> true },
+                protocols = listOf("TLSv1.3"),
+            )
+            val serverSecurity = DefaultSessionSecurity(
+                serverIdentity,
+                InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
+                { _, _ -> true },
+                protocols = listOf("TLSv1.2"),
+            )
+            val wire = MemoryWire()
+
+            val serverResult = async(Dispatchers.IO) { serverSecurity.acceptSecure(wire.server) }
+            val clientResult = clientSecurity.secure(wire.client, serverIdentity.deviceId)
+            val server = serverResult.await()
+
+            assertTrue(clientResult is FluxShareResult.Failure, "Expected failure, was $clientResult")
+            assertEquals(FluxShareError.SecurityFailure, clientResult.error)
+            assertTrue(server is FluxShareResult.Failure, "Expected failure, was $server")
+            assertEquals(FluxShareError.SecurityFailure, server.error)
+        }
+    }
+
+    @Test
+    fun `every policy cipher suite exists in the jdk`() {
+        val supported = SSLContext.getDefault().createSSLEngine().supportedCipherSuites.toSet()
+        for (suite in TlsPolicy.CIPHER_SUITES) {
+            assertTrue(suite in supported, "The JDK does not support $suite")
+        }
+    }
+
+    @Test
+    fun `cancelling a handshake closes the session and propagates`() = runBlocking {
+        withTimeout(30_000) {
+            val silent = SilentSession()
+            val security = DefaultSessionSecurity(
+                testIdentity("cancel-client"),
+                InMemoryPeerTrustStore(),
+                { _, _ -> true },
+            )
+
+            val pending = async(Dispatchers.Default) {
+                security.secure(silent, DeviceId("silent-peer"))
+            }
+            delay(250)
+            pending.cancel()
+
+            assertFailsWith<CancellationException> { pending.await() }
+            assertFalse(silent.isOpen, "A cancelled handshake must close the session")
+        }
+    }
+
+    @Test
+    fun `pairing prompt times out and closes the session`() = runBlocking {
+        withTimeout(30_000) {
+            val serverIdentity = testIdentity("prompt-timeout-server")
+            val clientIdentity = testIdentity("prompt-timeout-client")
+            val serverSecurity = DefaultSessionSecurity(
+                serverIdentity,
+                InMemoryPeerTrustStore(),
+                { _, _ ->
+                    delay(10_000)
+                    true
+                },
+                pairingTimeoutMillis = 200,
+            )
+            val clientSecurity = DefaultSessionSecurity(
+                clientIdentity,
+                InMemoryPeerTrustStore(),
+                { _, _ -> true },
+            )
+            val wire = MemoryWire()
+
+            val serverResult = async(Dispatchers.IO) { serverSecurity.acceptSecure(wire.server) }
+            clientSecurity.secure(wire.client, serverIdentity.deviceId).getOrFail()
+            val result = serverResult.await()
+
+            assertTrue(result is FluxShareResult.Failure, "Expected failure, was $result")
+            assertEquals(FluxShareError.SecurityFailure, result.error)
+            assertFalse(wire.server.isOpen, "The timed-out session must be closed")
+        }
+    }
+
+    @Test
+    fun `only one unknown peer prompt is pending at a time`() = runBlocking {
+        withTimeout(60_000) {
+            val serverIdentity = testIdentity("single-prompt-server")
+            val promptStarted = CompletableDeferred<Unit>()
+            val releasePrompt = CompletableDeferred<Unit>()
+            val limiter = PairingPromptLimiter(maxPromptsPerMinute = 2)
+            val serverSecurity = DefaultSessionSecurity(
+                serverIdentity,
+                InMemoryPeerTrustStore(),
+                { _, _ ->
+                    promptStarted.complete(Unit)
+                    releasePrompt.await()
+                    true
+                },
+                promptLimiter = limiter,
+                pairingTimeoutMillis = 30_000,
+            )
+
+            suspend fun attempt(name: String): FluxShareResult<SecureSession> = coroutineScope {
+                val wire = MemoryWire()
+                val server = async(Dispatchers.IO) { serverSecurity.acceptSecure(wire.server) }
+                val clientSecurity = DefaultSessionSecurity(
+                    testIdentity(name),
+                    InMemoryPeerTrustStore(),
+                    { _, _ -> true },
+                )
+                clientSecurity.secure(wire.client, serverIdentity.deviceId)
+                server.await()
+            }
+
+            val first = async(Dispatchers.IO) { attempt("pending-client") }
+            promptStarted.await()
+
+            // While the first prompt is open, another unknown peer must be
+            // refused immediately instead of queueing or consuming a slot.
+            val second = withTimeout(5_000) { attempt("concurrent-client") }
+            assertTrue(second is FluxShareResult.Failure, "Expected failure, was $second")
+            assertEquals(FluxShareError.SecurityFailure, second.error)
+
+            releasePrompt.complete(Unit)
+            assertTrue(first.await() is FluxShareResult.Success, "The first prompt must still succeed")
+
+            // The rejected peer did not consume a rate-limit slot: with a limit
+            // of two, a third prompt must still be allowed.
+            assertTrue(attempt("later-client") is FluxShareResult.Success)
         }
     }
 }

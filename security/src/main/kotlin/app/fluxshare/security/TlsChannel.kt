@@ -2,6 +2,7 @@ package app.fluxshare.security
 
 import app.fluxshare.core.FluxShareError
 import app.fluxshare.transport.TransportSession
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -103,8 +104,17 @@ internal class TlsChannel(
                         session.read(readBuffer, 0, readBuffer.size)
                     }
                     if (read < 0) {
-                        engineLock.withLock { closed.set(true) }
-                        return -1
+                        // A local close() means end of stream. A transport EOF
+                        // without a close_notify record is a truncated stream,
+                        // whether deliberate or a crashed peer: never report it
+                        // as a clean end, because the last records may be lost.
+                        val locallyClosed = engineLock.withLock {
+                            val was = closed.get()
+                            closed.set(true)
+                            was
+                        }
+                        if (locallyClosed) return -1
+                        throw FluxShareError.PeerUnavailable
                     }
                     if (read == 0) {
                         if (++emptyNetworkReads > MAX_EMPTY_NETWORK_READS) {
@@ -210,7 +220,13 @@ internal class TlsChannel(
                     coroutineScope {
                         val watchdog = launch {
                             delay(CLOSE_NOTIFY_TIMEOUT_MILLIS)
-                            runCatching { session.close() }
+                            try {
+                                session.close()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                // The session may already be gone.
+                            }
                         }
                         try {
                             sendCloseNotify()
@@ -222,10 +238,18 @@ internal class TlsChannel(
                     writeLock.unlock()
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Best effort: a failed close_notify never fails a close.
         } finally {
-            runCatching { session.close() }
+            try {
+                session.close()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Already closed.
+            }
         }
     }
 
@@ -233,12 +257,14 @@ internal class TlsChannel(
         val record = engineLock.withLock {
             engine.closeOutbound()
             netOut.clear()
-            val result = try {
+            try {
                 engine.wrap(EMPTY_BUFFER, netOut)
             } catch (e: SSLException) {
                 return
             }
-            if (result.status == Status.CLOSED || netOut.position() == 0) return
+            // A closing engine reports Status.CLOSED while still producing the
+            // close_notify record, so only an empty buffer means nothing to send.
+            if (netOut.position() == 0) return
             netOut.flip()
             ByteArray(netOut.remaining()).also { netOut.get(it) }
         }

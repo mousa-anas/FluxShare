@@ -105,11 +105,22 @@ internal class MemoryWire {
 
     fun recordedBytes(): ByteArray = synchronized(recorded) { recorded.toByteArray() }
 
+    /**
+     * Cuts the client -> server direction without a TLS close_notify, as a
+     * dropped connection or a crashed peer would. Buffered plaintext on the
+     * wire is lost.
+     */
+    fun severClientToServer() = aToB.sever()
+
     private inner class Pipe {
         private val mutex = Mutex()
         private val chunks = ArrayDeque<ByteArray>()
         private var available = 0
         private var closed = false
+
+        @Volatile
+        private var severed = false
+
         private val signal = Channel<Unit>(Channel.CONFLATED)
 
         suspend fun write(bytes: ByteArray) {
@@ -123,6 +134,7 @@ internal class MemoryWire {
         suspend fun read(destination: ByteArray, offset: Int, length: Int): Int {
             while (true) {
                 mutex.withLock {
+                    if (severed) return -1
                     if (available == 0) {
                         if (closed) return -1
                     } else {
@@ -148,6 +160,11 @@ internal class MemoryWire {
 
         suspend fun close() {
             mutex.withLock { closed = true }
+            signal.trySend(Unit)
+        }
+
+        fun sever() {
+            severed = true
             signal.trySend(Unit)
         }
     }

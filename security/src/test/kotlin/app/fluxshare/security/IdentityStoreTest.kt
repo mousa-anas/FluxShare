@@ -7,10 +7,12 @@ import kotlinx.coroutines.runBlocking
 import java.math.BigInteger
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.security.MessageDigest
 import java.security.interfaces.ECPublicKey
 import java.time.Duration
 import java.util.Comparator
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -101,6 +103,30 @@ class IdentityStoreTest {
             )
         } finally {
             deleteRecursively(directory)
+        }
+    }
+
+    @Test
+    fun `pkcs12 store accepts a relative file name`() = runBlocking {
+        // A bare name has no parent; the store must not pass a null directory
+        // to createTempFile when it persists the new identity.
+        val relative = Paths.get("fluxshare-relative-${UUID.randomUUID()}.p12")
+        try {
+            val created = Pkcs12IdentityStore(
+                relative,
+                "test-password-123".toCharArray(),
+                DeviceId("relative-device"),
+            ).loadOrCreate().getOrFail()
+
+            assertTrue(Files.exists(relative.toAbsolutePath()))
+
+            val reloaded = Pkcs12IdentityStore(relative, "test-password-123".toCharArray())
+                .loadOrCreate()
+                .getOrFail()
+            assertEquals(created.deviceId, reloaded.deviceId)
+            assertEquals(created.fingerprint, reloaded.fingerprint)
+        } finally {
+            Files.deleteIfExists(relative.toAbsolutePath())
         }
     }
 
