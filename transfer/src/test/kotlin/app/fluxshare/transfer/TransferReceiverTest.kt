@@ -61,7 +61,7 @@ class TransferReceiverTest {
                 }
 
                 val progress = async(Dispatchers.IO) {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { incoming ->
                             assertEquals(manifest.transferId, incoming.transferId)
                             assertEquals(REMOTE_DEVICE.displayName, incoming.peer.displayName)
@@ -117,7 +117,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError.TransferRejected> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Reject("no space") }
                         .collect { progress += it }
                 }
@@ -152,7 +152,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError.Unexpected> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .collect { progress += it }
                 }
@@ -193,7 +193,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.Unexpected> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -223,7 +223,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .collect { progress += it }
                 }
@@ -261,7 +261,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.ProtocolViolation> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -291,7 +291,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.ProtocolViolation> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -321,7 +321,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.ProtocolViolation> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -352,7 +352,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.ProtocolViolation> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -382,7 +382,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.ProtocolViolation> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -413,7 +413,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError.StorageUnavailable> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .collect { progress += it }
                 }
@@ -446,7 +446,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError.StorageUnavailable> {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .collect { progress += it }
                 }
@@ -473,7 +473,7 @@ class TransferReceiverTest {
                 }
 
                 assertFailsWith<FluxShareError.PeerUnavailable> {
-                    TransferReceiver(storage, handshakeTimeoutMillis = 200)
+                    TransferReceiver(storage, passThroughSecurity(), handshakeTimeoutMillis = 200)
                         .receive(listener) { TransferDecision.Accept }
                         .toList()
                 }
@@ -503,7 +503,7 @@ class TransferReceiverTest {
 
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError.PeerUnavailable> {
-                    TransferReceiver(storage, dataIdleTimeoutMillis = 200)
+                    TransferReceiver(storage, passThroughSecurity(), dataIdleTimeoutMillis = 200)
                         .receive(listener) { TransferDecision.Accept }
                         .collect { progress += it }
                 }
@@ -535,7 +535,7 @@ class TransferReceiverTest {
                 }
 
                 val progress = async(Dispatchers.IO) {
-                    TransferReceiver(storage, dataIdleTimeoutMillis = 200)
+                    TransferReceiver(storage, passThroughSecurity(), dataIdleTimeoutMillis = 200)
                         .receive(listener) {
                             delay(500)
                             TransferDecision.Accept
@@ -575,7 +575,7 @@ class TransferReceiverTest {
                 val progress = mutableListOf<TransferProgress>()
                 val sawData = CompletableDeferred<Unit>()
                 val collector = launch(Dispatchers.IO) {
-                    TransferReceiver(storage)
+                    TransferReceiver(storage, passThroughSecurity())
                         .receive(listener) { TransferDecision.Accept }
                         .collect { sample ->
                             progress += sample

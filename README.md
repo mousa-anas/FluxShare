@@ -41,7 +41,7 @@ Manifests describe flat file names only. Absolute paths, path separators, `.`/`.
 
 ### Limitations
 
-- **TCP sessions are neither encrypted nor authenticated in Phase 1.** Traffic can be read or modified by anyone on the network; use only on trusted networks.
+- Phase 1 shipped TCP sessions without encryption or authentication. That was a Phase 1 scope limit only: as of Phase 3 every transfer runs over an authenticated, encrypted TLS session (see below), and the transfer engines have no plaintext path.
 - `HELLO` identities are self-asserted; there is no pairing or device verification yet.
 - No compression, resumption, keepalive, or application-level flow control beyond TCP.
 - Directories and nested paths are not supported in manifests.
@@ -55,7 +55,11 @@ The `:security` module wraps a raw `TransportSession` in JDK TLS (`SSLEngine`) w
 - Each device has an ECDSA P-256 self-signed certificate that carries its `DeviceId` in a `fluxshare:device:<id>` SAN and is identified by the SHA-256 fingerprint of its DER encoding.
 - Peers are pinned by fingerprint. A known device presenting a different certificate fails hard (`PeerIdentityChanged`); an unknown device is paired by comparing a ten-digit code derived from both fingerprints, or by scanning a `fluxshare://pair?id=<deviceId>&fp=<hex>` link.
 - Mutual TLS: the server requires a client certificate. Only TLS 1.3 and TLS 1.2 with AEAD suites are enabled. Trust is decided after the handshake and before any application data is exchanged.
-- The transfer engines are not wired to `:security` yet; that is Phase 3 part 2.
+- The transfer engines are wired to `:security` and secure by default. `DefaultTransferEngine` and `TransferReceiver` require a `SessionSecurity`; there is no constructor, flag or fallback that sends file content in the clear. A sender authenticates the expected peer before writing `HELLO`; the receiver authenticates the accepted session before reading a single frame.
+- The protocol `HELLO` identity is bound to the certificate: the sender always announces the certificate's `DeviceId`, and the receiver fails with `PROTOCOL_VIOLATION` when `HELLO` names a different device than TLS proved. The device display name in `HELLO` is self-asserted, untrusted text; it is control-character stripped and length-limited before it reaches the approval UI.
+- Security failures (`SecurityFailure`, `PeerIdentityChanged`, `PeerUnavailable`) end the transfer as `FAILED` with the original error and close the session; nothing falls back to an insecure transport.
+
+Known limitation: the pairing code is still derived only from the two certificate fingerprints (with no additional session material), which part 2b will strengthen.
 
 See [`security/README.md`](security/README.md) for the threat model and design.
 

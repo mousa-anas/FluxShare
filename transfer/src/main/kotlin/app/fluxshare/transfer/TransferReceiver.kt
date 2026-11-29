@@ -1,13 +1,17 @@
 package app.fluxshare.transfer
 
+import app.fluxshare.core.DeviceId
 import app.fluxshare.core.FluxShareError
 import app.fluxshare.core.FluxShareResult
+import app.fluxshare.core.PeerDevice
 import app.fluxshare.protocol.FluxFrame
 import app.fluxshare.protocol.FluxFrameStream
 import app.fluxshare.protocol.FluxManifest
 import app.fluxshare.protocol.IncrementalSha256
 import app.fluxshare.protocol.ManifestEntry
 import app.fluxshare.protocol.ProtocolErrorCode
+import app.fluxshare.security.SecureSession
+import app.fluxshare.security.SessionSecurity
 import app.fluxshare.storage.FileSink
 import app.fluxshare.storage.StorageProvider
 import app.fluxshare.storage.TransferFile
@@ -47,11 +51,17 @@ import java.util.concurrent.atomic.AtomicReference
  * pending read, and closes the open sink. Partial files are not deleted because
  * [StorageProvider] has no delete operation.
  *
- * **Security:** the protocol and the TCP transport are neither encrypted nor
- * authenticated. Do not use them on untrusted networks.
+ * **Security:** the accepted session is authenticated and encrypted by
+ * [security] before any frame is read, and the `HELLO` device id must equal the
+ * certificate's `DeviceId`; a mismatch is a protocol violation and the transfer
+ * is refused before [onApproval] runs or any sink is created. The peer exposed
+ * to [onApproval] is built from the authenticated id, while its display name is
+ * self-asserted, untrusted text that is stripped of control characters and
+ * length-limited.
  */
 class TransferReceiver(
     private val storage: StorageProvider,
+    private val security: SessionSecurity,
     private val handshakeTimeoutMillis: Long = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
     private val dataIdleTimeoutMillis: Long = DEFAULT_DATA_IDLE_TIMEOUT_MILLIS,
 ) {
@@ -83,7 +93,13 @@ class TransferReceiver(
 
         val job = launch(start = CoroutineStart.LAZY) {
             try {
-                val session = listener.accept().orThrow()
+                val raw = listener.accept().orThrow()
+                sessionRef.set(raw)
+                // Nothing is read from the peer before it is authenticated.
+                val session = when (val secured = security.acceptSecure(raw)) {
+                    is FluxShareResult.Success -> secured.value
+                    is FluxShareResult.Failure -> throw secured.error
+                }
                 sessionRef.set(session)
                 val stream = FluxFrameStream(session)
 
@@ -92,6 +108,18 @@ class TransferReceiver(
                 }
                 val manifest = withTransferTimeout(handshakeTimeoutMillis, session) {
                     stream.readExpecting<FluxFrame.Manifest>("a manifest frame").manifest
+                }
+
+                // The announced identity must be the one TLS proved; otherwise a
+                // device could pose as another (paired or trusted) peer.
+                if (hello.peer.id != session.remoteDeviceId) {
+                    throw ReceiverFailure(
+                        FluxShareError.ProtocolViolation(
+                            "HELLO announced ${hello.peer.id.value} but the certificate proves " +
+                                "${session.remoteDeviceId.value}.",
+                        ),
+                        ProtocolErrorCode.PROTOCOL_VIOLATION,
+                    )
                 }
 
                 val progress = TransferProgressReporter(
@@ -107,7 +135,7 @@ class TransferReceiver(
                 // Deliberately outside every timeout: a human is deciding.
                 val decision = onApproval(
                     IncomingTransfer(
-                        peer = hello.peer,
+                        peer = authenticatedPeer(hello, session.remoteDeviceId),
                         transferId = manifest.transferId,
                         files = manifest.files,
                     ),
@@ -312,6 +340,21 @@ class TransferReceiver(
         }
     }
 
+    /**
+     * Builds the peer shown to the user from the authenticated identity.
+     *
+     * Only the display name and platform come from `HELLO`; the id can never be
+     * chosen by the peer. The name is self-asserted text, so control characters
+     * are removed and its length is bounded before it reaches any UI.
+     */
+    private fun authenticatedPeer(hello: FluxFrame.Hello, remoteDeviceId: DeviceId): PeerDevice =
+        PeerDevice(
+            id = remoteDeviceId,
+            displayName = hello.peer.displayName.toWireText(MAX_DISPLAY_NAME_BYTES)
+                ?: DEFAULT_DISPLAY_NAME,
+            platform = hello.peer.platform,
+        )
+
     private suspend fun replyWithError(
         session: TransportSession?,
         code: ProtocolErrorCode?,
@@ -327,5 +370,10 @@ class TransferReceiver(
 
         /** Longest silence tolerated while waiting for the next file frame. */
         const val DEFAULT_DATA_IDLE_TIMEOUT_MILLIS: Long = 30 * 1_000L
+
+        /** Byte budget for the self-asserted display name shown to the user. */
+        internal const val MAX_DISPLAY_NAME_BYTES: Int = 128
+
+        internal const val DEFAULT_DISPLAY_NAME: String = "Unknown device"
     }
 }

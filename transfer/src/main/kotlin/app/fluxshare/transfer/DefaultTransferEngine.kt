@@ -9,6 +9,9 @@ import app.fluxshare.protocol.FluxFrameStream
 import app.fluxshare.protocol.IncrementalSha256
 import app.fluxshare.protocol.ManifestEntry
 import app.fluxshare.protocol.ManifestValidator
+import app.fluxshare.security.DeviceIdentity
+import app.fluxshare.security.SecureSession
+import app.fluxshare.security.SessionSecurity
 import app.fluxshare.storage.FileSource
 import app.fluxshare.storage.StorageProvider
 import app.fluxshare.storage.TransferFile
@@ -43,13 +46,20 @@ import java.util.concurrent.ConcurrentHashMap
  * session is closed (a blocking socket read ignores cancellation) and the
  * transfer fails with [FluxShareError.PeerUnavailable].
  *
- * **Security:** the protocol and the TCP transport are neither encrypted nor
- * authenticated. Do not use them on untrusted networks.
+ * **Security:** every transfer is encrypted and mutually authenticated. The raw
+ * transport session is handed to [security] before a single protocol frame is
+ * written, and the connection fails (with the security error unchanged) when
+ * the peer cannot be authenticated. The `HELLO` device id is always
+ * [localIdentity]'s certificate id, which [localDevice]'s id must match, so the
+ * identity a peer authenticates and the identity the protocol announces cannot
+ * diverge.
  */
 class DefaultTransferEngine(
     private val transport: Transport,
     private val storage: StorageProvider,
     private val localDevice: PeerDevice,
+    private val localIdentity: DeviceIdentity,
+    private val security: SessionSecurity,
     private val endpoints: PeerEndpointResolver,
     chunkSizeBytes: Int = TransferChunking.DEFAULT_CHUNK_SIZE_BYTES,
     private val approvalTimeoutMillis: Long = DEFAULT_APPROVAL_TIMEOUT_MILLIS,
@@ -60,6 +70,9 @@ class DefaultTransferEngine(
     private val active = ConcurrentHashMap<TransferId, ActiveTransfer>()
 
     init {
+        require(localDevice.id == localIdentity.deviceId) {
+            "localDevice.id must be the certificate DeviceId; HELLO may not assert a different identity."
+        }
         require(approvalTimeoutMillis > 0) {
             "approvalTimeoutMillis must be positive, was $approvalTimeoutMillis"
         }
@@ -90,6 +103,7 @@ class DefaultTransferEngine(
                 try {
                     val connected = connect(request, reporter, entry)
                     session = connected
+                    // Only protocol frames travel on the authenticated session.
                     val stream = FluxFrameStream(connected)
 
                     stream.write(FluxFrame.Hello(localDevice))
@@ -161,23 +175,38 @@ class DefaultTransferEngine(
         entry.job?.cancel()
     }
 
+    /**
+     * Connects and authenticates the peer before anything is sent.
+     *
+     * The raw session is registered as soon as it exists so [cancel] can close
+     * it during the handshake; afterwards the secure session replaces it, and
+     * closing either one closes the underlying transport.
+     */
     private suspend fun connect(
         request: TransferRequest,
         reporter: TransferProgressReporter,
         entry: ActiveTransfer,
-    ): TransportSession {
+    ): SecureSession {
         reporter.emit(TransferState.CONNECTING)
 
         val endpoint = when (val resolved = endpoints.resolve(request.peer)) {
             is FluxShareResult.Success -> resolved.value
             is FluxShareResult.Failure -> throw resolved.error
         }
-        val session = when (val connected = transport.connect(endpoint)) {
+        val raw = when (val connected = transport.connect(endpoint)) {
             is FluxShareResult.Success -> connected.value
             is FluxShareResult.Failure -> throw connected.error
         }
-        entry.session = session
-        return session
+        entry.session = raw
+
+        // A security failure is surfaced unchanged (SecurityFailure,
+        // PeerIdentityChanged, PeerUnavailable) and nothing is written.
+        val secure = when (val secured = security.secure(raw, request.peer.id)) {
+            is FluxShareResult.Success -> secured.value
+            is FluxShareResult.Failure -> throw secured.error
+        }
+        entry.session = secure
+        return secure
     }
 
     private suspend fun awaitApproval(

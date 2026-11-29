@@ -92,11 +92,24 @@ Application data that arrives with the last handshake flight is buffered inside
 the channel and only handed out by `read()`, which the caller only reaches after
 `DefaultSessionSecurity` accepted the peer.
 
+### Use by the transfer engines
+
+The transfer engines require a `SessionSecurity`; there is no plaintext path in
+main sources. A sender calls `secure()` before writing any protocol frame and
+surfaces security errors unchanged, and a receiver calls `acceptSecure()` before
+reading a frame. `HELLO`'s device id must equal the certificate `DeviceId`;
+otherwise the receiver answers `PROTOCOL_VIOLATION` and never reaches approval
+or touches storage. Display names remain self-asserted, untrusted text.
+
 ### Known limitations
 
-- `close_notify` is best effort. A truncated TLS stream is reported as end of
-  stream; truncation is detected at the protocol layer (frame lengths, per-file
-  digests and `TRANSFER_COMPLETE`), not by TLS alone.
+- A transport EOF without a `close_notify` is reported as
+  `FluxShareError.PeerUnavailable`, so a truncated stream is never mistaken for
+  a clean end. Truncation is also caught at the protocol layer (frame lengths,
+  per-file digests and `TRANSFER_COMPLETE`).
+- The pairing code is still derived only from the two certificate fingerprints,
+  without additional session material; part 2b will strengthen it (for example
+  with ephemeral key material bound into the code).
 - TLS 1.2 has no encrypted handshake; certificates and `DeviceId` are visible to
   a passive attacker (the fingerprints are public anyway). TLS 1.3 is preferred
   whenever both peers support it.

@@ -503,7 +503,7 @@ class TransferEngineTest {
         files = files,
     )
 
-    private fun engine(
+    private suspend fun engine(
         storage: StorageProvider,
         port: Int,
         chunkSizeBytes: Int = 1024,
@@ -513,6 +513,8 @@ class TransferEngineTest {
         transport = TcpTransport(),
         storage = storage,
         localDevice = LOCAL_DEVICE,
+        localIdentity = testIdentity(LOCAL_DEVICE.id.value),
+        security = passThroughSecurity(),
         endpoints = PeerEndpointResolver {
             FluxShareResult.Success(TransportEndpoint("127.0.0.1", port))
         },
@@ -521,10 +523,12 @@ class TransferEngineTest {
         dataIdleTimeoutMillis = dataIdleTimeoutMillis,
     )
 
-    private fun engineWithDefaults(storage: StorageProvider, port: Int) = DefaultTransferEngine(
+    private suspend fun engineWithDefaults(storage: StorageProvider, port: Int) = DefaultTransferEngine(
         transport = TcpTransport(),
         storage = storage,
         localDevice = LOCAL_DEVICE,
+        localIdentity = testIdentity(LOCAL_DEVICE.id.value),
+        security = passThroughSecurity(),
         endpoints = PeerEndpointResolver {
             FluxShareResult.Success(TransportEndpoint("127.0.0.1", port))
         },
