@@ -20,6 +20,7 @@ import app.fluxshare.transport.TransportSession
 import app.fluxshare.transport.tcp.TcpTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
@@ -27,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -133,13 +135,16 @@ class SecureTransferTest {
             val approvals = AtomicInteger()
             val files = listOf(TransferFile("file", "file.txt", 5, "text/plain"))
             val listener = TcpTransport().listen(0).requireSuccess("listen")
+            val dropped = CopyOnWriteArrayList<FluxShareError>()
             try {
                 val receiving = async(Dispatchers.IO) {
-                    runCatching {
-                        TransferReceiver(receiverStorage, receiver.security())
-                            .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
-                            .toList()
-                    }
+                    TransferReceiver(
+                        receiverStorage,
+                        receiver.security(),
+                        onConnectionDropped = { dropped += it },
+                    )
+                        .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
+                        .toList()
                 }
                 val progress = mutableListOf<TransferProgress>()
                 val error = assertFailsWith<FluxShareError.SecurityFailure> {
@@ -153,10 +158,13 @@ class SecureTransferTest {
                         )
                         .collect { progress += it }
                 }
-                receiving.await()
+                // The receiver drops the failed connection and keeps listening.
+                withTimeout(10_000) { while (dropped.isEmpty()) delay(50) }
+                receiving.cancelAndJoin()
 
                 assertEquals(FluxShareError.SecurityFailure, error)
                 assertEquals(TransferState.FAILED, progress.last().state)
+                assertEquals(1, dropped.size, "the failed connection must be dropped")
                 assertEquals(0, approvals.get(), "no manifest may reach the approval callback")
                 assertTrue(receiverStorage.createdSinks.isEmpty())
             } finally {
@@ -171,52 +179,63 @@ class SecureTransferTest {
             // Same DeviceId, different key: the pin must catch the rotation.
             val pinned = testIdentity("rotated-device")
             val rotated = testIdentity("rotated-device")
-            val sender = Node(rotated)
-            val senderTrust = InMemoryPeerTrustStore()
             val receiver = Node(
                 identity = testIdentity("rotating-receiver"),
                 trust = InMemoryPeerTrustStore(
                     mapOf(DeviceId("rotated-device") to pinned.fingerprint),
                 ),
             )
-            senderTrust.trust(receiver.identity.deviceId, receiver.identity.fingerprint)
-            sender.trust = senderTrust
+            fun senderFor(identity: DeviceIdentity) = Node(
+                identity,
+                InMemoryPeerTrustStore(
+                    mapOf(receiver.identity.deviceId to receiver.identity.fingerprint),
+                ),
+            )
+            val rotatedSender = senderFor(rotated)
+            val legitSender = senderFor(pinned)
 
             val storage = FakeStorage().apply { addFile("file", patterned(256, seed = 8)) }
             val receiverStorage = FakeStorage()
             val files = listOf(TransferFile("file", "file.bin", 256))
             val listener = TcpTransport().listen(0).requireSuccess("listen")
+            val dropped = CopyOnWriteArrayList<FluxShareError>()
             try {
-                // runCatching keeps an expected failing child from cancelling
-                // the test scope before its outcome is inspected.
                 val receiving = async(Dispatchers.IO) {
-                    runCatching {
-                        TransferReceiver(receiverStorage, receiver.security())
-                            .receive(listener) { TransferDecision.Accept }
-                            .toList()
-                    }
+                    TransferReceiver(
+                        receiverStorage,
+                        receiver.security(),
+                        onConnectionDropped = { dropped += it },
+                    )
+                        .receive(listener) { TransferDecision.Accept }
+                        .toList()
                 }
-                val sending = async(Dispatchers.IO) {
-                    runCatching {
-                        engine(sender, storage, listener.endpoint.port)
-                            .execute(request(receiver, files))
-                            .toList()
-                    }
+                val rotatedOutcome = runCatching {
+                    engine(rotatedSender, storage, listener.endpoint.port)
+                        .execute(request(receiver, files))
+                        .toList()
                 }
+                assertTrue(
+                    rotatedOutcome.isFailure && rotatedOutcome.exceptionOrNull() is FluxShareError,
+                    "the rotated certificate must fail, was $rotatedOutcome",
+                )
+                withTimeout(10_000) { while (dropped.isEmpty()) delay(50) }
+                assertTrue(
+                    dropped.single() is FluxShareError.PeerIdentityChanged,
+                    "expected PeerIdentityChanged, was ${dropped.single()}",
+                )
 
-                val receiverOutcome = receiving.await()
-                assertTrue(
-                    receiverOutcome.exceptionOrNull() is FluxShareError.PeerIdentityChanged,
-                    "expected PeerIdentityChanged, was $receiverOutcome",
-                )
-                val senderOutcome = sending.await()
-                assertTrue(
-                    senderOutcome.isFailure && senderOutcome.exceptionOrNull() is FluxShareError,
-                    "the sender must fail too, was $senderOutcome",
-                )
+                // The same listener still accepts the real owner of that DeviceId.
+                val sent = engine(legitSender, storage, listener.endpoint.port)
+                    .execute(request(receiver, files))
+                    .toList()
+                val received = receiving.await()
+
+                assertEquals(TransferState.COMPLETED, sent.last().state)
+                assertEquals(TransferState.COMPLETED, received.last().state)
+                assertEquals(1, dropped.size)
                 assertEquals(0, receiver.prompts.get(), "a rotation must never prompt")
-                assertEquals(0, sender.prompts.get())
-                assertTrue(receiverStorage.createdSinks.isEmpty(), "no sink may be opened")
+                assertEquals(0, legitSender.prompts.get())
+                assertEquals(1, receiverStorage.createdSinks.size)
             } finally {
                 listener.close()
             }
@@ -233,13 +252,16 @@ class SecureTransferTest {
             val approvals = AtomicInteger()
             val files = listOf(TransferFile("file", "file.bin", 128))
             val listener = TcpTransport().listen(0).requireSuccess("listen")
+            val dropped = CopyOnWriteArrayList<FluxShareError>()
             try {
                 val receiving = async(Dispatchers.IO) {
-                    runCatching {
-                        TransferReceiver(receiverStorage, receiver.security(accept = false))
-                            .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
-                            .toList()
-                    }
+                    TransferReceiver(
+                        receiverStorage,
+                        receiver.security(accept = false),
+                        onConnectionDropped = { dropped += it },
+                    )
+                        .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
+                        .toList()
                 }
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError> {
@@ -247,10 +269,16 @@ class SecureTransferTest {
                         .execute(request(receiver, files))
                         .collect { progress += it }
                 }
-                receiving.await()
+                // A declined pairing is a security failure before HELLO: dropped.
+                withTimeout(10_000) { while (dropped.isEmpty()) delay(50) }
+                receiving.cancelAndJoin()
 
                 assertEquals(TransferState.FAILED, progress.last().state)
                 assertTrue(progress.none { it.state == TransferState.COMPLETED })
+                assertTrue(
+                    dropped.single() is FluxShareError.SecurityFailure,
+                    "expected SecurityFailure, was ${dropped.single()}",
+                )
                 assertEquals(0, approvals.get())
                 assertTrue(receiverStorage.createdSinks.isEmpty())
             } finally {
@@ -272,13 +300,16 @@ class SecureTransferTest {
             sender.trust.trust(receiver.identity.deviceId, receiver.identity.fingerprint)
             receiver.trust.trust(sender.identity.deviceId, sender.identity.fingerprint)
             val forged = RelabeledSecurity(receiver.security(), DeviceId("impostor"))
+            val dropped = CopyOnWriteArrayList<FluxShareError>()
             try {
                 val receiving = async(Dispatchers.IO) {
-                    runCatching {
-                        TransferReceiver(receiverStorage, forged)
-                            .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
-                            .toList()
-                    }
+                    TransferReceiver(
+                        receiverStorage,
+                        forged,
+                        onConnectionDropped = { dropped += it },
+                    )
+                        .receive(listener) { approvals.incrementAndGet(); TransferDecision.Accept }
+                        .toList()
                 }
                 val progress = mutableListOf<TransferProgress>()
                 assertFailsWith<FluxShareError> {
@@ -286,10 +317,13 @@ class SecureTransferTest {
                         .execute(request(receiver, files))
                         .collect { progress += it }
                 }
-                val receiverOutcome = receiving.await()
+                // There is no valid authenticated HELLO, so the connection is
+                // dropped and the receiver keeps listening.
+                withTimeout(10_000) { while (dropped.isEmpty()) delay(50) }
+                receiving.cancelAndJoin()
                 assertTrue(
-                    receiverOutcome.exceptionOrNull() is FluxShareError.ProtocolViolation,
-                    "expected a protocol violation, was $receiverOutcome",
+                    dropped.single() is FluxShareError.ProtocolViolation,
+                    "expected a protocol violation, was ${dropped.single()}",
                 )
 
                 assertEquals(0, approvals.get(), "a mismatched identity must never reach approval")

@@ -30,6 +30,20 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Receives files from one sending FluxShare device over an accepted session.
  *
+ * [receive] keeps listening: any device on the network can reach the listening
+ * port, so a connection that fails before a valid, authenticated `HELLO`
+ * (security failure, handshake or handshake-read timeout, malformed frame
+ * before `HELLO`, peer disconnect, or a `HELLO` naming a device other than the
+ * certificate's) is dropped and closed and the receiver accepts the next one.
+ * [maxDroppedConnections] bounds that budget; above it the flow ends with the
+ * last failure. A failure after a valid authenticated `HELLO` — manifest,
+ * approval, data, confirmation — ends the transfer exactly as before.
+ *
+ * Connections are handled sequentially, which means a slow unauthenticated
+ * peer can occupy the receiver for up to [handshakeTimeoutMillis] before it is
+ * dropped (a slowloris). Run the receiver behind a network that only a LAN can
+ * reach, or shorten the handshake timeout, when that matters.
+ *
  * The frame sequence is validated before anything is written: the sender's
  * `HELLO` and `MANIFEST` are read, the manifest is validated by the protocol
  * codec, and only then is [onApproval] asked. File content is read only after
@@ -43,27 +57,32 @@ import java.util.concurrent.atomic.AtomicReference
  * session.
  *
  * Waiting is bounded: [handshakeTimeoutMillis] covers `HELLO`/`MANIFEST` and
- * [dataIdleTimeoutMillis] covers each wait for the next frame. The time spent in
+ * [dataIdleTimeoutMillis] covers each wait for the next frame *and* every frame
+ * this side writes (`MANIFEST_RESPONSE`, `TRANSFER_COMPLETE`, `ERROR`), so a
+ * peer that stops reading cannot stall the receiver. The time spent in
  * [onApproval] is not counted. On expiry the session is closed and the transfer
  * fails with [FluxShareError.PeerUnavailable].
  *
- * Cancelling the collecting coroutine closes the session, which unblocks a
- * pending read, and closes the open sink. Partial files are not deleted because
- * [StorageProvider] has no delete operation.
+ * Cancelling the collecting coroutine closes the listener, which unblocks a
+ * pending accept, and closes any open session and sink. Partial files are not
+ * deleted because [StorageProvider] has no delete operation.
  *
  * **Security:** the accepted session is authenticated and encrypted by
  * [security] before any frame is read, and the `HELLO` device id must equal the
- * certificate's `DeviceId`; a mismatch is a protocol violation and the transfer
- * is refused before [onApproval] runs or any sink is created. The peer exposed
- * to [onApproval] is built from the authenticated id, while its display name is
- * self-asserted, untrusted text that is stripped of control characters and
- * length-limited.
+ * certificate's `DeviceId`; a mismatch is dropped like any other pre-`HELLO`
+ * failure and the transfer never reaches [onApproval] or storage. Error frames
+ * are only ever written through a [SecureSession], never through the raw
+ * pre-authentication session. The peer exposed to [onApproval] is built from
+ * the authenticated id, while its display name is self-asserted, untrusted text
+ * that is stripped of control characters and length-limited.
  */
 class TransferReceiver(
     private val storage: StorageProvider,
     private val security: SessionSecurity,
     private val handshakeTimeoutMillis: Long = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
     private val dataIdleTimeoutMillis: Long = DEFAULT_DATA_IDLE_TIMEOUT_MILLIS,
+    private val maxDroppedConnections: Int = DEFAULT_MAX_DROPPED_CONNECTIONS,
+    private val onConnectionDropped: (FluxShareError) -> Unit = {},
 ) {
 
     init {
@@ -73,13 +92,18 @@ class TransferReceiver(
         require(dataIdleTimeoutMillis > 0) {
             "dataIdleTimeoutMillis must be positive, was $dataIdleTimeoutMillis"
         }
+        require(maxDroppedConnections > 0) {
+            "maxDroppedConnections must be positive, was $maxDroppedConnections"
+        }
     }
 
     /**
-     * Receives one transfer over an already listening [listener].
+     * Accepts connections until one transfer completes or fails, or until more
+     * than [maxDroppedConnections] connections failed before a valid `HELLO`.
      *
-     * The caller keeps ownership of [listener] and must close it; the accepted
-     * session is owned and closed by this flow.
+     * The accepted session is owned and closed by this flow. The listener is
+     * owned by the caller, except that cancelling the collecting coroutine
+     * closes it so a pending accept can return.
      */
     fun receive(
         listener: TransportListener,
@@ -88,112 +112,155 @@ class TransferReceiver(
         val out = channel
         val sessionRef = AtomicReference<TransportSession?>(null)
         val sinkRef = AtomicReference<FileSink?>(null)
-        var reporter: TransferProgressReporter? = null
         var failure: FluxShareError? = null
 
         val job = launch(start = CoroutineStart.LAZY) {
+            var dropped = 0
             try {
-                val raw = listener.accept().orThrow()
-                sessionRef.set(raw)
-                // Nothing is read from the peer before it is authenticated.
-                val session = when (val secured = security.acceptSecure(raw)) {
-                    is FluxShareResult.Success -> secured.value
-                    is FluxShareResult.Failure -> throw secured.error
-                }
-                sessionRef.set(session)
-                val stream = FluxFrameStream(session)
+                while (true) {
+                    val raw = listener.accept().orThrow()
+                    sessionRef.set(raw)
 
-                val hello = withTransferTimeout(handshakeTimeoutMillis, session) {
-                    stream.readExpecting<FluxFrame.Hello>("a hello frame")
-                }
-                val manifest = withTransferTimeout(handshakeTimeoutMillis, session) {
-                    stream.readExpecting<FluxFrame.Manifest>("a manifest frame").manifest
-                }
+                    var reporter: TransferProgressReporter? = null
+                    var offerAccepted = false
+                    try {
+                        // Nothing is read from the peer before it is authenticated.
+                        val session = when (val secured = security.acceptSecure(raw)) {
+                            is FluxShareResult.Success -> secured.value
+                            is FluxShareResult.Failure -> throw secured.error
+                        }
+                        sessionRef.set(session)
+                        val stream = FluxFrameStream(session)
 
-                // The announced identity must be the one TLS proved; otherwise a
-                // device could pose as another (paired or trusted) peer.
-                if (hello.peer.id != session.remoteDeviceId) {
-                    throw ReceiverFailure(
-                        FluxShareError.ProtocolViolation(
-                            "HELLO announced ${hello.peer.id.value} but the certificate proves " +
-                                "${session.remoteDeviceId.value}.",
-                        ),
-                        ProtocolErrorCode.PROTOCOL_VIOLATION,
-                    )
-                }
+                        val hello = withTransferTimeout(handshakeTimeoutMillis, session) {
+                            stream.readExpecting<FluxFrame.Hello>("a hello frame")
+                        }
+                        val manifest = withTransferTimeout(handshakeTimeoutMillis, session) {
+                            stream.readExpecting<FluxFrame.Manifest>("a manifest frame").manifest
+                        }
 
-                val progress = TransferProgressReporter(
-                    out = out,
-                    transferId = manifest.transferId,
-                    totalBytes = manifest.totalBytes,
-                )
-                reporter = progress
-                // The local transfer id is only known once the manifest arrived.
-                progress.emit(TransferState.CONNECTING)
-                progress.emit(TransferState.AWAITING_APPROVAL)
+                        // The announced identity must be the one TLS proved;
+                        // otherwise a device could pose as another (paired or
+                        // trusted) peer.
+                        if (hello.peer.id != session.remoteDeviceId) {
+                            throw ReceiverFailure(
+                                FluxShareError.ProtocolViolation(
+                                    "HELLO announced ${hello.peer.id.value} but the certificate proves " +
+                                        "${session.remoteDeviceId.value}.",
+                                ),
+                                ProtocolErrorCode.PROTOCOL_VIOLATION,
+                            )
+                        }
+                        // From here the offer is authenticated; failures below
+                        // end this transfer instead of being dropped.
+                        offerAccepted = true
 
-                // Deliberately outside every timeout: a human is deciding.
-                val decision = onApproval(
-                    IncomingTransfer(
-                        peer = authenticatedPeer(hello, session.remoteDeviceId),
-                        transferId = manifest.transferId,
-                        files = manifest.files,
-                    ),
-                )
-                when (decision) {
-                    is TransferDecision.Accept -> {
-                        stream.write(
-                            FluxFrame.ManifestResponse(manifest.transferId, accepted = true),
+                        val progress = TransferProgressReporter(
+                            out = out,
+                            transferId = manifest.transferId,
+                            totalBytes = manifest.totalBytes,
                         )
-                        progress.emit(TransferState.TRANSFERRING)
-                        receiveFiles(stream, session, manifest, progress, sinkRef)
-                        // The sender only reports success after this frame.
-                        stream.write(FluxFrame.TransferComplete(manifest.transferId))
-                        progress.emit(TransferState.COMPLETED)
-                    }
+                        reporter = progress
+                        // The local transfer id is only known once the manifest arrived.
+                        progress.emit(TransferState.CONNECTING)
+                        progress.emit(TransferState.AWAITING_APPROVAL)
 
-                    is TransferDecision.Reject -> {
-                        stream.write(
-                            FluxFrame.ManifestResponse(
+                        // Deliberately outside every timeout: a human is deciding.
+                        val decision = onApproval(
+                            IncomingTransfer(
+                                peer = authenticatedPeer(hello, session.remoteDeviceId),
                                 transferId = manifest.transferId,
-                                accepted = false,
-                                reason = decision.reason.toWireText(),
+                                files = manifest.files,
                             ),
                         )
-                        throw ReceiverFailure(FluxShareError.TransferRejected, reply = null)
+                        when (decision) {
+                            is TransferDecision.Accept -> {
+                                writeFrame(session, stream) {
+                                    FluxFrame.ManifestResponse(manifest.transferId, accepted = true)
+                                }
+                                progress.emit(TransferState.TRANSFERRING)
+                                receiveFiles(stream, session, manifest, progress, sinkRef)
+                                // The sender only reports success after this frame.
+                                writeFrame(session, stream) {
+                                    FluxFrame.TransferComplete(manifest.transferId)
+                                }
+                                progress.emit(TransferState.COMPLETED)
+                            }
+
+                            is TransferDecision.Reject -> {
+                                writeFrame(session, stream) {
+                                    FluxFrame.ManifestResponse(
+                                        transferId = manifest.transferId,
+                                        accepted = false,
+                                        reason = decision.reason.toWireText(),
+                                    )
+                                }
+                                throw ReceiverFailure(FluxShareError.TransferRejected, reply = null)
+                            }
+                        }
+                        return@launch
+                    } catch (e: CancellationException) {
+                        reporter?.emitTerminal(TransferState.CANCELLED)
+                        return@launch
+                    } catch (e: Exception) {
+                        val (error, reply) = e.toReceiverFailure()
+                        replyWithError(sessionRef.get(), reply, error.message)
+                        if (!offerAccepted) {
+                            dropped++
+                            onConnectionDropped(error)
+                            if (dropped > maxDroppedConnections) {
+                                failure = error
+                                return@launch
+                            }
+                            continue
+                        }
+                        // A failure after a valid HELLO ends the transfer as before.
+                        failure = error
+                        reporter?.emit(TransferState.FAILED)
+                        return@launch
+                    } finally {
+                        withContext(NonCancellable) {
+                            sinkRef.get()?.let { sink -> runCatching { sink.close() } }
+                            sinkRef.set(null)
+                            sessionRef.get()?.let { session -> runCatching { session.close() } }
+                            sessionRef.set(null)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
-                reporter?.emitTerminal(TransferState.CANCELLED)
+                // The collector is gone; the outer finally closes the listener.
             } catch (e: Exception) {
-                val (error, reply) = e.toReceiverFailure()
-                // Malformed frames and storage failures are reported to the peer
-                // when the session still allows writing.
-                replyWithError(sessionRef.get(), reply, error.message)
-                failure = error
-                reporter?.emit(TransferState.FAILED)
-            } finally {
-                withContext(NonCancellable) {
-                    sinkRef.get()?.let { sink -> runCatching { sink.close() } }
-                    sinkRef.set(null)
-                    sessionRef.get()?.let { session -> runCatching { session.close() } }
-                }
+                failure = e.toReceiverFailure().first
             }
         }
 
         job.start()
+        var cancelled = false
         try {
             job.join()
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
         } finally {
-            // Closing the session here unblocks a pending read before the worker
+            // Closing here unblocks a pending accept and read before the worker
             // is awaited; blocking socket I/O ignores cancellation alone.
             withContext(NonCancellable) {
                 sessionRef.get()?.let { session -> runCatching { session.close() } }
+                if (cancelled) runCatching { listener.close() }
                 job.cancelAndJoin()
             }
         }
 
         failure?.let { throw it }
+    }
+
+    /** Writes one frame, bounded by the data idle timeout. */
+    private suspend fun writeFrame(
+        session: TransportSession,
+        stream: FluxFrameStream,
+        frame: () -> FluxFrame,
+    ) {
+        withTransferTimeout(dataIdleTimeoutMillis, session) { stream.write(frame()) }
     }
 
     private suspend fun receiveFiles(
@@ -355,21 +422,38 @@ class TransferReceiver(
             platform = hello.peer.platform,
         )
 
+    /**
+     * Writes an error frame, but only through an authenticated, encrypted
+     * session: the raw pre-authentication session must never receive protocol
+     * bytes, and the write is bounded so a peer that stops reading cannot stall
+     * the receiver.
+     */
     private suspend fun replyWithError(
         session: TransportSession?,
         code: ProtocolErrorCode?,
         message: String?,
     ) {
-        if (code == null || session == null || !session.isOpen) return
-        FluxFrameStream(session).writeErrorQuietly(code, message)
+        val secure = session as? SecureSession ?: return
+        if (code == null || !secure.isOpen) return
+        runCatching {
+            withTransferTimeout(dataIdleTimeoutMillis, secure) {
+                FluxFrameStream(secure).writeErrorQuietly(code, message)
+            }
+        }
     }
 
     companion object {
         /** Time allowed for `HELLO` and `MANIFEST` after a session is accepted. */
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS: Long = 15 * 1_000L
 
-        /** Longest silence tolerated while waiting for the next file frame. */
+        /** Longest silence tolerated while waiting for the next file frame or write. */
         const val DEFAULT_DATA_IDLE_TIMEOUT_MILLIS: Long = 30 * 1_000L
+
+        /**
+         * Connections that may fail before a valid authenticated `HELLO` before
+         * the receiver gives up and ends with the last failure.
+         */
+        const val DEFAULT_MAX_DROPPED_CONNECTIONS: Int = 20
 
         /** Byte budget for the self-asserted display name shown to the user. */
         internal const val MAX_DISPLAY_NAME_BYTES: Int = 128

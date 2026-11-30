@@ -106,7 +106,9 @@ class DefaultTransferEngine(
                     // Only protocol frames travel on the authenticated session.
                     val stream = FluxFrameStream(connected)
 
-                    stream.write(FluxFrame.Hello(localDevice))
+                    withTransferTimeout(dataIdleTimeoutMillis, connected) {
+                        stream.write(FluxFrame.Hello(localDevice))
+                    }
 
                     val manifest = ManifestValidator.validate(
                         transferId = transferId,
@@ -118,13 +120,15 @@ class DefaultTransferEngine(
                             )
                         },
                     )
-                    stream.write(FluxFrame.Manifest(manifest))
+                    withTransferTimeout(dataIdleTimeoutMillis, connected) {
+                        stream.write(FluxFrame.Manifest(manifest))
+                    }
 
                     reporter.emit(TransferState.AWAITING_APPROVAL)
                     awaitApproval(stream, connected, transferId)
 
                     reporter.emit(TransferState.TRANSFERRING)
-                    sendFiles(stream, request.files, reporter)
+                    sendFiles(stream, connected, request.files, reporter)
 
                     awaitOutcome(stream, connected, transferId)
                     // An explicit cancel() may have closed the session between the
@@ -171,7 +175,12 @@ class DefaultTransferEngine(
     override suspend fun cancel(transferId: TransferId) {
         val entry = active[transferId] ?: return
         entry.cancelled = true
-        entry.session?.let { session -> runCatching { session.close() } }
+        // A cancelled caller must still release the socket: closing a secure
+        // session suspends on its own I/O, which an already-cancelled coroutine
+        // would abort before reaching the transport.
+        withContext(NonCancellable) {
+            entry.session?.let { session -> runCatching { session.close() } }
+        }
         entry.job?.cancel()
     }
 
@@ -233,6 +242,7 @@ class DefaultTransferEngine(
 
     private suspend fun sendFiles(
         stream: FluxFrameStream,
+        session: TransportSession,
         files: List<TransferFile>,
         reporter: TransferProgressReporter,
     ) {
@@ -262,18 +272,25 @@ class DefaultTransferEngine(
                         )
                     }
 
-                    stream.write(
-                        FluxFrame.Data(
-                            fileIndex = index,
-                            offset = offset,
-                            bytes = buffer.copyOf(read),
-                        ),
-                    )
+                    // A receiver that stops reading must not stall the sender
+                    // forever: the watchdog closes the session after the idle
+                    // timeout and the write then fails with PeerUnavailable.
+                    withTransferTimeout(dataIdleTimeoutMillis, session) {
+                        stream.write(
+                            FluxFrame.Data(
+                                fileIndex = index,
+                                offset = offset,
+                                bytes = buffer.copyOf(read),
+                            ),
+                        )
+                    }
                     digest.update(buffer, offset = 0, length = read)
                     offset += read
                     reporter.advance(read.toLong())
                 }
-                stream.write(FluxFrame.FileDigest(fileIndex = index, sha256 = digest.digest()))
+                withTransferTimeout(dataIdleTimeoutMillis, session) {
+                    stream.write(FluxFrame.FileDigest(fileIndex = index, sha256 = digest.digest()))
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 package app.fluxshare.transfer
 
 import app.fluxshare.core.FluxShareError
+import app.fluxshare.core.FluxShareResult
 import app.fluxshare.protocol.FluxFrame
 import app.fluxshare.protocol.IncrementalSha256
 import app.fluxshare.protocol.ProtocolErrorCode
@@ -461,24 +462,117 @@ class TransferReceiverTest {
     }
 
     @Test
-    fun `times out waiting for the hello`() = runBlocking {
+    fun `a dropped connection does not stop the next transfer`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val dropped = mutableListOf<FluxShareError>()
+            val payload = patterned(16, seed = 9)
+            val manifest = manifestOf(entryOf("file.bin", payload.size.toLong()))
+            try {
+                // A peer that connects and never sends a HELLO must be dropped
+                // instead of holding or ending the receiver.
+                val silent = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.drain()
+                }
+                delay(200)
+                val progress = async(Dispatchers.IO) {
+                    TransferReceiver(
+                        storage,
+                        passThroughSecurity(),
+                        handshakeTimeoutMillis = 300,
+                        onConnectionDropped = { dropped += it },
+                    ).receive(listener) { TransferDecision.Accept }.toList()
+                }
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, payload)
+                    remote.expectFrame<FluxFrame.TransferComplete>()
+                }
+
+                val received = progress.await()
+                peer.await()
+                silent.await()
+
+                assertEquals(TransferState.COMPLETED, received.last().state)
+                assertEquals(listOf<FluxShareError>(FluxShareError.PeerUnavailable), dropped)
+                assertContentEquals(payload, storage.received("file.bin"))
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `exceeding the drop budget ends with the last failure`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val dropped = mutableListOf<FluxShareError>()
+            try {
+                val first = startClient(transport, listener.endpoint.port) { it.drain() }
+                delay(150)
+                val receiving = async(Dispatchers.IO) {
+                    runCatching {
+                        TransferReceiver(
+                            storage,
+                            passThroughSecurity(),
+                            handshakeTimeoutMillis = 200,
+                            maxDroppedConnections = 1,
+                            onConnectionDropped = { dropped += it },
+                        ).receive(listener) { TransferDecision.Accept }.toList()
+                    }
+                }
+                val second = startClient(transport, listener.endpoint.port) { it.drain() }
+
+                val outcome = receiving.await()
+                assertEquals(
+                    FluxShareError.PeerUnavailable,
+                    outcome.exceptionOrNull(),
+                    "the flow must end with the last dropped connection's failure",
+                )
+                assertEquals(2, dropped.size)
+                first.await()
+                second.await()
+                assertTrue(storage.createdSinks.isEmpty())
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling while waiting for a connection closes the listener and session`() = runBlocking {
         withTimeout(20_000) {
             val transport = TcpTransport()
             val listener = transport.listen(0).requireSuccess("listen")
             val storage = FakeStorage()
             try {
+                // An open, authenticated session that is still reading HELLO.
                 val peer = startClient(transport, listener.endpoint.port) { remote ->
-                    // Connect and stay silent.
                     remote.drain()
                 }
-
-                assertFailsWith<FluxShareError.PeerUnavailable> {
-                    TransferReceiver(storage, passThroughSecurity(), handshakeTimeoutMillis = 200)
+                delay(150)
+                val collector = launch(Dispatchers.IO) {
+                    TransferReceiver(storage, passThroughSecurity(), handshakeTimeoutMillis = 30_000)
                         .receive(listener) { TransferDecision.Accept }
-                        .toList()
+                        .collect { }
                 }
-                peer.await()
-                assertTrue(storage.createdSinks.isEmpty())
+                delay(200)
+                collector.cancelAndJoin()
+
+                // The session was closed, so the scripted peer sees end of stream.
+                withTimeout(5_000) { peer.await() }
+                // The listener was closed too, so accept fails instead of blocking.
+                val accepted = withTimeout(5_000) { listener.accept() }
+                assertTrue(
+                    accepted is FluxShareResult.Failure,
+                    "cancelling must close the listener, was $accepted",
+                )
             } finally {
                 listener.close()
             }

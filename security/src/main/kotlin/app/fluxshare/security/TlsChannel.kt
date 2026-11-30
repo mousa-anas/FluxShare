@@ -4,6 +4,7 @@ import app.fluxshare.core.FluxShareError
 import app.fluxshare.transport.TransportSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -214,6 +215,15 @@ internal class TlsChannel(
      */
     suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Closing from a cancelled coroutine must still reach the socket, whose
+        // close() suspends in withContext(ioDispatcher) and would otherwise
+        // throw before releasing the transport.
+        withContext(NonCancellable) {
+            closeUnderlying()
+        }
+    }
+
+    private suspend fun closeUnderlying() {
         try {
             if (writeLock.tryLock()) {
                 try {

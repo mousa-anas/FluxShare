@@ -155,8 +155,34 @@ The transfer engines require a `SessionSecurity`; there is no plaintext path in
 main sources. A sender calls `secure()` before writing any protocol frame and
 surfaces security errors unchanged, and a receiver calls `acceptSecure()` before
 reading a frame. `HELLO`'s device id must equal the certificate `DeviceId`;
-otherwise the receiver answers `PROTOCOL_VIOLATION` and never reaches approval
-or touches storage. Display names remain self-asserted, untrusted text.
+otherwise the receiver answers `PROTOCOL_VIOLATION` over the authenticated
+session, drops that connection and never reaches approval or touches storage.
+Display names remain self-asserted, untrusted text.
+
+The receiver keeps listening. Connections that fail before a valid,
+authenticated `HELLO` — a security failure (including a declined pairing or a
+rotated certificate), a TLS handshake or handshake-read timeout, a malformed
+frame before `HELLO`, a disconnect or a mismatched `HELLO` id — are closed and
+dropped, and the next connection is accepted. `maxDroppedConnections` (default
+20) bounds the budget; above it the flow ends with the last failure, and
+`onConnectionDropped` observes each dropped connection's error (never secrets).
+Connections are handled sequentially, so a slow unauthenticated peer can occupy
+the receiver for up to the handshake timeout: a slowloris that the transport
+cannot prevent, only bound. Failures after a valid authenticated `HELLO` end the
+transfer exactly as before.
+
+Every frame write — `HELLO`, `MANIFEST`, `DATA` and `FILE_DIGEST` on the sending
+side, `MANIFEST_RESPONSE`, `TRANSFER_COMPLETE` and `ERROR` on the receiving side
+— is bounded by `dataIdleTimeoutMillis`. A peer that stops reading closes the
+session and the transfer fails with `PeerUnavailable`; the timeout costs one
+watchdog coroutine and timer per frame.
+
+Closing a session while handling cancellation (a cancelled handshake or pairing
+prompt, a cancelled transfer) happens under `NonCancellable`. A plain close
+suspends in `withContext(ioDispatcher)`, which an already cancelled coroutine
+aborts immediately, leaking the socket — so `establish`, `TlsChannel.close`,
+`TransferEngine.cancel` and the receiver's cleanup all close under
+`NonCancellable`.
 
 ### Known limitations
 
@@ -174,8 +200,13 @@ or touches storage. Display names remain self-asserted, untrusted text.
 - The JVM identity file is protected by a password the caller supplies and by
   file permissions, not by hardware.
 - A blocked transport *write* cannot be cancelled by coroutine cancellation; the
-  close path handles it with a watchdog, but callers should still close the
-  session to abort a stuck write.
+  close path handles it with a watchdog and the transfer layer bounds every
+  frame write by `dataIdleTimeoutMillis`, so a stuck write fails with
+  `PeerUnavailable` instead of hanging.
+- A receiver accepts one connection at a time, so an unauthenticated peer that
+  connects and stays quiet can delay the next transfer by up to the handshake
+  timeout (a bounded slowloris); there is no per-IP limit or concurrent accept
+  loop yet.
 
 ## API
 

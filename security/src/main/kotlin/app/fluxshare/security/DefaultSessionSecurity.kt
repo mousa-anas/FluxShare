@@ -7,9 +7,11 @@ import app.fluxshare.transport.TransportSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -145,10 +147,12 @@ class DefaultSessionSecurity(
                 TlsSecureSession(channel, session.endpoint, peer.deviceId),
             )
         } catch (e: CancellationException) {
-            try {
-                session.close()
-            } catch (_: Exception) {
-                // Cancellation wins; closing is best effort.
+            // A plain close() would rethrow immediately in an already-cancelled
+            // coroutine (its own withContext sees the cancellation), leaving the
+            // socket open. Closing must therefore escape cancellation, or the
+            // peer never learns that this side is gone.
+            withContext(NonCancellable) {
+                runCatching { session.close() }
             }
             throw e
         } catch (e: FluxShareError) {
@@ -160,14 +164,10 @@ class DefaultSessionSecurity(
         }
     }
 
-    /** Closes [session], rethrowing cancellation instead of swallowing it. */
+    /** Closes [session] even when the calling coroutine is already cancelled. */
     private suspend fun closeQuietly(session: TransportSession) {
-        try {
-            session.close()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Closing is best effort; the original failure is what matters.
+        withContext(NonCancellable) {
+            runCatching { session.close() }
         }
     }
 
