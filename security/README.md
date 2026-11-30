@@ -24,9 +24,11 @@ protocol correctly.
   `DeviceId` is a hard failure (`FluxShareError.PeerIdentityChanged`), never a
   prompt and never an automatic re-trust.
 - **Man in the middle during pairing** — the first session is authenticated by a
-  ten-digit code derived from both fingerprints, compared out of band
-  (`PairingCode`), or by scanning a `fluxshare://pair` link that carries the
-  peer fingerprint. A substituted certificate changes the code.
+  ten-digit commit-reveal code bound to both certificates *and* both fresh
+  session nonces (see below), compared out of band, or by scanning a
+  `fluxshare://pair` link that carries the peer fingerprint. A relay or a
+  substituted certificate produces different codes on the two screens, and the
+  code cannot be precomputed from public fingerprints.
 
 ### Out of scope
 
@@ -72,12 +74,67 @@ Keystore implementation will implement the same interface.
 
 | Peer state | Result |
 | --- | --- |
-| Fingerprint pinned for that `DeviceId` | accepted, no prompt |
-| `DeviceId` known, different fingerprint | `PeerIdentityChanged`, connection closed, no prompt |
-| Unknown `DeviceId` | `confirmPairing(deviceId, code)`; accept pins the certificate, decline or timeout fails with `SecurityFailure` |
+| Fingerprint pinned for that `DeviceId` | accepted, no prompt (the peer may still prompt for this device) |
+| `DeviceId` known, different fingerprint | `PeerIdentityChanged`, connection closed, no prompt, no pairing message sent |
+| Unknown `DeviceId` | `confirmPairing(deviceId, code, NEW_DEVICE)`; accept pins the certificate, decline or timeout fails with `SecurityFailure` |
 
-Unknown-peer prompts are rate limited (`PairingPromptLimiter`, default three per
-minute, configurable) so a rogue device cannot flood the user with dialogs.
+Prompts for a new device are rate limited (`PairingPromptLimiter`, default three
+per minute, configurable) and only one may be pending at a time, so a rogue
+device cannot flood or queue dialogs. See the pairing exchange below.
+
+### Pairing exchange (commit-reveal SAS)
+
+Every session runs this fixed-size exchange inside `establish`, over the TLS
+channel, after the handshake and the certificate checks and before any
+`SecureSession` is returned — so application data is impossible earlier:
+
+```
+M1  client -> server  "FXP1" | state(1) | SHA-256(clientNonce)   37 bytes
+M2  server -> client  "FXP1" | state(1) | serverNonce            37 bytes
+M3  client -> server  clientNonce                               32 bytes
+M4  both directions   decision(1)   0x01 accept, 0x00 decline
+```
+
+`state` is `0x00` UNKNOWN (no pin) or `0x01` KNOWN (fingerprint pinned and
+equal); any other magic or state value is a `SecurityFailure`. The server checks
+`SHA-256(clientNonce)` from M3 against the M1 commitment before it shows a code,
+so the connecting side must choose its nonce before it learns the server's.
+M1–M3 always run; if both sides are KNOWN no prompt and no M4 are needed.
+
+When either side is UNKNOWN, both compute
+
+```
+SAS = first 8 bytes of SHA-256("FluxShare-SAS-v2" || sorted(fingerprints)
+                               || clientNonce || serverNonce) mod 10^10
+```
+
+and both call `confirmPairing(deviceId, code, reason)`. Ten decimal digits are
+about 33 bits. Because both nonces are fresh and the connecting side is bound by
+its commitment, an attacker who knows both public fingerprints cannot precompute
+certificates or codes that two victims would agree on: a relay terminates two
+different TLS sessions, so each victim's code includes a different certificate
+fingerprint.
+
+```kotlin
+enum class PairingReason {
+    NEW_DEVICE,          // this device does not know the peer yet
+    KNOWN_DEVICE_REPAIR  // this device trusts the peer, but the peer does not trust it
+}
+```
+
+The confirmation is symmetric on purpose. A device that already trusts the peer
+still asks the user (`KNOWN_DEVICE_REPAIR`), so a one-way trust relationship
+cannot be exploited from the trusting side. Only when **both** decisions are
+accept is trust stored: the UNKNOWN side pins the certificate, the KNOWN side
+keeps its existing pin. A decline on either side stores nothing on either side
+and returns `FluxShareError.SecurityFailure` to both peers — the peer sees the
+explicit decline byte, not a bare `PeerUnavailable`. A raw EOF or cut wire
+anywhere in the exchange is `PeerUnavailable`, and nothing is stored.
+
+Timeouts: M1–M3 are bounded by `handshakeTimeoutMillis` (default 15 s) and the
+local prompt plus waiting for the peer's M4 by `pairingTimeoutMillis` (default
+120 s). A timeout cancels the prompt, closes the underlying session and fails
+with `SecurityFailure`. Nonces, keys and plaintext are never logged.
 
 ### Session
 
@@ -107,9 +164,9 @@ or touches storage. Display names remain self-asserted, untrusted text.
   `FluxShareError.PeerUnavailable`, so a truncated stream is never mistaken for
   a clean end. Truncation is also caught at the protocol layer (frame lengths,
   per-file digests and `TRANSFER_COMPLETE`).
-- The pairing code is still derived only from the two certificate fingerprints,
-  without additional session material; part 2b will strengthen it (for example
-  with ephemeral key material bound into the code).
+- The pairing code depends on the user comparing ten digits on two screens. A
+  pairing link (QR code) scanned from the other device remains the stronger path
+  because it pins the fingerprint out of band without a comparison.
 - TLS 1.2 has no encrypted handshake; certificates and `DeviceId` are visible to
   a passive attacker (the fingerprints are public anyway). TLS 1.3 is preferred
   whenever both peers support it.
@@ -123,8 +180,9 @@ or touches storage. Display names remain self-asserted, untrusted text.
 ## API
 
 ```kotlin
-val security = DefaultSessionSecurity(identity, trustStore) { deviceId, code ->
-    askTheUserToCompare(deviceId, code) // true when the codes match
+val security = DefaultSessionSecurity(identity, trustStore) { deviceId, code, reason ->
+    // reason is NEW_DEVICE or KNOWN_DEVICE_REPAIR; true when the codes match
+    askTheUserToCompare(deviceId, code, reason)
 }
 
 // connecting side: fails unless the peer proves exactly this DeviceId
@@ -139,9 +197,12 @@ and the transfer engines use it exactly like a raw session.
 
 ## Tests
 
-`./gradlew :security:test` covers mutual handshake and negotiation, pairing
-(shared code, accept, decline, pinned peers, certificate rotation, prompt
-flooding), pairing links, confidentiality and integrity of the byte stream
-(recorded wire bytes, one flipped ciphertext byte), multi-MiB and mixed-size
-transfers, concurrent read/write, close-unblocks-read, handshake timeout, a real
-`FluxFrameStream` round trip and a loopback `TcpTransport` session.
+`./gradlew :security:test` covers mutual handshake and negotiation, the
+commit-reveal pairing exchange (both unknown, asymmetric trust, both known, a
+mismatched commitment reveal, a relay attacker with two certificates, wire cuts
+in M2 and M4, a peer silent after the handshake and one that never sends its
+decision, the prompt timeout and cancellation, prompt flooding), pairing links,
+confidentiality and integrity of the byte stream (recorded wire bytes, one
+flipped ciphertext byte), multi-MiB and mixed-size transfers, concurrent
+read/write, close-unblocks-read, a real `FluxFrameStream` round trip and a
+loopback `TcpTransport` pairing session.

@@ -16,10 +16,13 @@ class PairingTest {
     private val fingerprintB = CertificateFingerprint.parse("bb".repeat(32))
     private val fingerprintC = CertificateFingerprint.parse("cc".repeat(32))
 
+    private val clientNonce = ByteArray(PairingCode.NONCE_BYTES) { it.toByte() }
+    private val serverNonce = ByteArray(PairingCode.NONCE_BYTES) { (it + 128).toByte() }
+
     @Test
-    fun `pairing code is identical on both devices and formatted`() {
-        val fromClient = PairingCode.derive(fingerprintA, fingerprintB)
-        val fromServer = PairingCode.derive(fingerprintB, fingerprintA)
+    fun `pairing code is identical on both roles and formatted`() {
+        val fromClient = PairingCode.derive(fingerprintA, fingerprintB, clientNonce, serverNonce)
+        val fromServer = PairingCode.derive(fingerprintB, fingerprintA, clientNonce, serverNonce)
 
         assertEquals(fromClient, fromServer)
         assertEquals(12, fromClient.display.length)
@@ -29,9 +32,38 @@ class PairingTest {
 
     @Test
     fun `pairing code changes when one certificate changes`() {
-        val original = PairingCode.derive(fingerprintA, fingerprintB)
-        val substituted = PairingCode.derive(fingerprintA, fingerprintC)
+        val original = PairingCode.derive(fingerprintA, fingerprintB, clientNonce, serverNonce)
+        val substituted = PairingCode.derive(fingerprintA, fingerprintC, clientNonce, serverNonce)
         assertNotEquals(original, substituted)
+    }
+
+    @Test
+    fun `fresh nonces change the code for the same certificates`() {
+        val first = PairingCode.derive(fingerprintA, fingerprintB, clientNonce, serverNonce)
+        val otherClientNonce = ByteArray(PairingCode.NONCE_BYTES) { (it + 7).toByte() }
+        val otherServerNonce = ByteArray(PairingCode.NONCE_BYTES) { (it + 42).toByte() }
+        val newClientNonce = PairingCode.derive(
+            fingerprintA,
+            fingerprintB,
+            otherClientNonce,
+            serverNonce,
+        )
+        val newServerNonce = PairingCode.derive(
+            fingerprintA,
+            fingerprintB,
+            clientNonce,
+            otherServerNonce,
+        )
+
+        assertNotEquals(first, newClientNonce)
+        assertNotEquals(first, newServerNonce)
+    }
+
+    @Test
+    fun `the code binds nonces of the right size`() {
+        assertFailsWith<IllegalArgumentException> {
+            PairingCode.derive(fingerprintA, fingerprintB, ByteArray(4), serverNonce)
+        }
     }
 
     @Test

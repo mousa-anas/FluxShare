@@ -153,7 +153,7 @@ class TlsSessionTest {
             val security = DefaultSessionSecurity(
                 identity = identity,
                 trustStore = InMemoryPeerTrustStore(),
-                confirmPairing = { _, _ -> true },
+                confirmPairing = { _, _, _ -> true },
                 handshakeTimeoutMillis = 200,
             )
 
@@ -241,12 +241,12 @@ class TlsSessionTest {
                 val clientSecurity = DefaultSessionSecurity(
                     clientIdentity,
                     InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
                 val serverSecurity = DefaultSessionSecurity(
                     serverIdentity,
                     InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
 
                 val serverDeferred = async(Dispatchers.IO) { serverSecurity.acceptSecure(rawServer) }
@@ -308,13 +308,13 @@ class TlsSessionTest {
             val clientSecurity = DefaultSessionSecurity(
                 clientIdentity,
                 InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
-                { _, _ -> true },
+                { _, _, _ -> true },
                 protocols = listOf("TLSv1.2"),
             )
             val serverSecurity = DefaultSessionSecurity(
                 serverIdentity,
                 InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                { _, _ -> true },
+                { _, _, _ -> true },
                 protocols = listOf("TLSv1.2"),
             )
 
@@ -351,13 +351,13 @@ class TlsSessionTest {
             val clientSecurity = DefaultSessionSecurity(
                 clientIdentity,
                 InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
-                { _, _ -> true },
+                { _, _, _ -> true },
                 protocols = listOf("TLSv1.3"),
             )
             val serverSecurity = DefaultSessionSecurity(
                 serverIdentity,
                 InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                { _, _ -> true },
+                { _, _, _ -> true },
                 protocols = listOf("TLSv1.2"),
             )
             val wire = MemoryWire()
@@ -388,7 +388,7 @@ class TlsSessionTest {
             val security = DefaultSessionSecurity(
                 testIdentity("cancel-client"),
                 InMemoryPeerTrustStore(),
-                { _, _ -> true },
+                { _, _, _ -> true },
             )
 
             val pending = async(Dispatchers.Default) {
@@ -403,32 +403,44 @@ class TlsSessionTest {
     }
 
     @Test
-    fun `pairing prompt times out and closes the session`() = runBlocking {
+    fun `pairing prompt times out, is cancelled and closes the session`() = runBlocking {
         withTimeout(30_000) {
             val serverIdentity = testIdentity("prompt-timeout-server")
             val clientIdentity = testIdentity("prompt-timeout-client")
+            val promptCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
             val serverSecurity = DefaultSessionSecurity(
                 serverIdentity,
                 InMemoryPeerTrustStore(),
-                { _, _ ->
-                    delay(10_000)
-                    true
+                { _, _, _ ->
+                    try {
+                        delay(10_000)
+                        true
+                    } finally {
+                        promptCancelled.set(true)
+                    }
                 },
                 pairingTimeoutMillis = 200,
             )
             val clientSecurity = DefaultSessionSecurity(
                 clientIdentity,
                 InMemoryPeerTrustStore(),
-                { _, _ -> true },
+                { _, _, _ -> true },
             )
             val wire = MemoryWire()
 
+            val started = System.currentTimeMillis()
             val serverResult = async(Dispatchers.IO) { serverSecurity.acceptSecure(wire.server) }
-            clientSecurity.secure(wire.client, serverIdentity.deviceId).getOrFail()
+            val clientResult = clientSecurity.secure(wire.client, serverIdentity.deviceId)
             val result = serverResult.await()
 
             assertTrue(result is FluxShareResult.Failure, "Expected failure, was $result")
             assertEquals(FluxShareError.SecurityFailure, result.error)
+            assertTrue(promptCancelled.get(), "The timed-out prompt must be cancelled")
+            assertTrue(
+                System.currentTimeMillis() - started < 5_000,
+                "The prompt timeout must bound the pairing exchange",
+            )
+            assertTrue(clientResult is FluxShareResult.Failure, "Expected failure, was $clientResult")
             assertFalse(wire.server.isOpen, "The timed-out session must be closed")
         }
     }
@@ -443,7 +455,7 @@ class TlsSessionTest {
             val serverSecurity = DefaultSessionSecurity(
                 serverIdentity,
                 InMemoryPeerTrustStore(),
-                { _, _ ->
+                { _, _, _ ->
                     promptStarted.complete(Unit)
                     releasePrompt.await()
                     true
@@ -458,7 +470,7 @@ class TlsSessionTest {
                 val clientSecurity = DefaultSessionSecurity(
                     testIdentity(name),
                     InMemoryPeerTrustStore(),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
                 clientSecurity.secure(wire.client, serverIdentity.deviceId)
                 server.await()

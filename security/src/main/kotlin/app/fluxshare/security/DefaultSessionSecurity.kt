@@ -11,15 +11,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509ExtendedTrustManager
 
 /**
- * TLS with pinned self-signed identities.
+ * TLS with pinned self-signed identities, and a commit-reveal pairing exchange.
  *
  * ### What this protects against
  *
@@ -30,6 +32,25 @@ import javax.net.ssl.X509ExtendedTrustManager
  * pinning by certificate fingerprint prevents impersonation of a paired device;
  * the pairing code (or a pairing link) authenticates the certificates out of
  * band, which is what stops a man in the middle during the very first session.
+ *
+ * ### Pairing exchange
+ *
+ * Every session runs this exchange over the TLS channel, after the handshake
+ * and the certificate checks, and before any [SecureSession] is returned:
+ *
+ * ```
+ * M1 client -> server  "FXP1" | state(1) | SHA-256(clientNonce)   (37 bytes)
+ * M2 server -> client  "FXP1" | state(1) | serverNonce            (37 bytes)
+ * M3 client -> server  clientNonce                                 (32 bytes)
+ * M4 both directions   decision(1)  0x01 accept, 0x00 decline
+ * ```
+ *
+ * M3 lets the server check the commitment before it shows a code, so the
+ * connecting side must pick its nonce before it sees the server's. Both nonces
+ * feed [PairingCode], so an attacker who knows the public fingerprints cannot
+ * precompute codes that two victims would agree on. M4 is symmetric: both
+ * devices confirm the same code, including one that already trusts the peer, so
+ * a one-way trust relationship cannot be exploited from the trusting side.
  *
  * ### What it does not protect against
  *
@@ -43,31 +64,37 @@ import javax.net.ssl.X509ExtendedTrustManager
  * The TLS trust manager accepts every certificate, because there is no CA.
  * Instead the peer certificate is authenticated here, after the handshake and
  * before any application data is read or written: a pinned fingerprint is
- * accepted, an unknown device goes through [confirmPairing], and a known device
- * presenting a different certificate is a hard failure.
+ * accepted, an unknown device goes through the pairing exchange, and a known
+ * device presenting a different certificate is a hard failure before a single
+ * byte of the exchange is sent.
  *
  * @param identity this device's identity, created by an [IdentityStore].
  * @param trustStore pinned peers.
- * @param confirmPairing asks the user to compare [PairingCode] with the peer;
- * no UI type crosses this boundary. A prompt rate limit is applied before it is
- * called.
- * @param handshakeTimeoutMillis upper bound for the TLS handshake; on expiry
- * the underlying session is closed.
- * @param pairingTimeoutMillis upper bound for one [confirmPairing] prompt; on
- * expiry the prompt is cancelled and the session fails closed.
+ * @param confirmPairing asks the user to compare [PairingCode] with the peer and
+ * report [PairingReason]; no UI type crosses this boundary. The prompt is
+ * bounded by [pairingTimeoutMillis]. Prompts for [PairingReason.NEW_DEVICE] are
+ * rate limited and only one may be pending at a time.
+ * @param handshakeTimeoutMillis upper bound for the TLS handshake and for
+ * exchange messages M1..M3; on expiry the underlying session is closed.
+ * @param pairingTimeoutMillis upper bound for one [confirmPairing] prompt and
+ * for waiting on the peer's M4 decision; on expiry the prompt is cancelled and
+ * the session fails closed.
  * @param protocols TLS protocol versions to offer, intersected with what the
  * engine supports. Tests use it to pin TLS 1.2 or TLS 1.3.
+ * @param nonceSource source of the 32-byte pairing nonces. Injectable so tests
+ * can make the SAS deterministic; production uses [SecureRandom].
  */
 class DefaultSessionSecurity(
     private val identity: DeviceIdentity,
     private val trustStore: PeerTrustStore,
-    private val confirmPairing: suspend (DeviceId, PairingCode) -> Boolean,
+    private val confirmPairing: suspend (DeviceId, PairingCode, PairingReason) -> Boolean,
     private val handshakeTimeoutMillis: Long = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
     private val promptLimiter: PairingPromptLimiter = PairingPromptLimiter(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sslContext: SSLContext = createSslContext(identity),
     private val pairingTimeoutMillis: Long = DEFAULT_PAIRING_TIMEOUT_MILLIS,
     internal val protocols: List<String> = TlsPolicy.PROTOCOLS,
+    internal val nonceSource: () -> ByteArray = { randomNonce() },
 ) : SessionSecurity {
 
     init {
@@ -84,7 +111,7 @@ class DefaultSessionSecurity(
      * without waiting and without consuming a prompt-rate-limit slot, so a
      * flood of connections cannot queue prompts or starve the real one.
      */
-    private val promptPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val promptPending = AtomicBoolean(false)
 
     override suspend fun secure(
         session: TransportSession,
@@ -111,10 +138,11 @@ class DefaultSessionSecurity(
             val channel = TlsChannel(session, engine, ioDispatcher)
 
             val certificate = handshakeWithTimeout(session, channel)
-            val remoteDeviceId = authenticate(certificate, expectedRemoteDeviceId)
+            val peer = authenticate(certificate, expectedRemoteDeviceId)
+            confirmPeer(session, channel, clientMode, peer)
 
             FluxShareResult.Success(
-                TlsSecureSession(channel, session.endpoint, remoteDeviceId),
+                TlsSecureSession(channel, session.endpoint, peer.deviceId),
             )
         } catch (e: CancellationException) {
             try {
@@ -146,13 +174,13 @@ class DefaultSessionSecurity(
     /**
      * Decides whether the authenticated certificate belongs to the expected peer.
      *
-     * Runs before any application data is exposed, and closes the session on
-     * every failure path.
+     * Runs before any pairing message is sent, and closes the session on every
+     * failure path.
      */
     private suspend fun authenticate(
         certificate: X509Certificate,
         expectedRemoteDeviceId: DeviceId?,
-    ): DeviceId {
+    ): AuthenticatedPeer {
         val remoteDeviceId = deviceIdFromCertificate(certificate)
             ?: throw FluxShareError.SecurityFailure
         if (expectedRemoteDeviceId != null && expectedRemoteDeviceId != remoteDeviceId) {
@@ -162,32 +190,209 @@ class DefaultSessionSecurity(
         val fingerprint = CertificateFingerprint.of(certificate)
         val pinned = trustStore.fingerprintFor(remoteDeviceId)
         when {
-            pinned == fingerprint -> Unit
+            pinned == fingerprint -> return AuthenticatedPeer(remoteDeviceId, fingerprint, known = true)
 
             pinned != null -> throw FluxShareError.PeerIdentityChanged(
                 "Device ${remoteDeviceId.value} presented a different identity certificate.",
             )
 
-            else -> {
-                // Refuse a second concurrent unknown peer before touching the
-                // rate limiter, so it cannot consume a prompt slot.
-                if (!promptPending.compareAndSet(false, true)) {
-                    throw FluxShareError.SecurityFailure
-                }
-                try {
-                    if (!promptLimiter.tryAcquire()) throw FluxShareError.SecurityFailure
-                    val code = PairingCode.derive(identity.fingerprint, fingerprint)
-                    val accepted = withTimeoutOrNull(pairingTimeoutMillis) {
-                        confirmPairing(remoteDeviceId, code)
-                    } ?: throw FluxShareError.SecurityFailure
-                    if (!accepted) throw FluxShareError.SecurityFailure
-                    trustStore.trust(remoteDeviceId, fingerprint)
-                } finally {
-                    promptPending.set(false)
-                }
-            }
+            else -> return AuthenticatedPeer(remoteDeviceId, fingerprint, known = false)
         }
-        return remoteDeviceId
+    }
+
+    /**
+     * Runs the commit-reveal exchange and, when either side is unknown, the
+     * symmetric pairing confirmation. Pins the peer only when both sides agreed.
+     */
+    private suspend fun confirmPeer(
+        session: TransportSession,
+        channel: TlsChannel,
+        clientMode: Boolean,
+        peer: AuthenticatedPeer,
+    ) {
+        val localState = if (peer.known) STATE_KNOWN else STATE_UNKNOWN
+        val exchange = if (clientMode) {
+            clientExchange(session, channel, localState)
+        } else {
+            serverExchange(session, channel, localState)
+        }
+
+        val pairingNeeded =
+            exchange.clientState == STATE_UNKNOWN || exchange.serverState == STATE_UNKNOWN
+        if (!pairingNeeded) return
+
+        val clientFingerprint = if (clientMode) identity.fingerprint else peer.fingerprint
+        val serverFingerprint = if (clientMode) peer.fingerprint else identity.fingerprint
+        val code = PairingCode.derive(
+            clientFingerprint,
+            serverFingerprint,
+            exchange.clientNonce,
+            exchange.serverNonce,
+        )
+        val reason =
+            if (localState == STATE_UNKNOWN) PairingReason.NEW_DEVICE else PairingReason.KNOWN_DEVICE_REPAIR
+
+        val accepted = promptPeer(peer.deviceId, code, reason)
+        val bothAccepted = exchangeDecisions(session, channel, accepted)
+        if (!bothAccepted) throw FluxShareError.SecurityFailure
+
+        // The unknown side pins; a side that already knew the peer keeps its pin
+        // (it was compared against the certificate before the exchange started).
+        if (!peer.known) trustStore.trust(peer.deviceId, peer.fingerprint)
+    }
+
+    /** M1, M2 and M3, as the connecting side. */
+    private suspend fun clientExchange(
+        session: TransportSession,
+        channel: TlsChannel,
+        localState: Byte,
+    ): Exchange = bounded(session, handshakeTimeoutMillis) {
+        val clientNonce = nextNonce()
+        writeAll(channel, message(localState, sha256(clientNonce)))
+        val reply = readExactly(channel, HEADER_BYTES + PairingCode.NONCE_BYTES)
+        requireMagic(reply)
+        val serverState = requireState(reply[MAGIC.size])
+        val serverNonce = reply.copyOfRange(HEADER_BYTES, HEADER_BYTES + PairingCode.NONCE_BYTES)
+        writeAll(channel, clientNonce)
+        Exchange(localState, serverState, clientNonce, serverNonce)
+    }
+
+    /** M1, M2 and M3, as the accepting side. */
+    private suspend fun serverExchange(
+        session: TransportSession,
+        channel: TlsChannel,
+        localState: Byte,
+    ): Exchange = bounded(session, handshakeTimeoutMillis) {
+        val first = readExactly(channel, HEADER_BYTES + PairingCode.NONCE_BYTES)
+        requireMagic(first)
+        val clientState = requireState(first[MAGIC.size])
+        val commitment = first.copyOfRange(HEADER_BYTES, HEADER_BYTES + PairingCode.NONCE_BYTES)
+        val serverNonce = nextNonce()
+        writeAll(channel, message(localState, serverNonce))
+        val reveal = readExactly(channel, PairingCode.NONCE_BYTES)
+        if (!MessageDigest.isEqual(sha256(reveal), commitment)) {
+            throw FluxShareError.SecurityFailure
+        }
+        Exchange(clientState, localState, reveal, serverNonce)
+    }
+
+    /** Local prompt followed by M4 in both directions. @return true when both accepted. */
+    private suspend fun exchangeDecisions(
+        session: TransportSession,
+        channel: TlsChannel,
+        accepted: Boolean,
+    ): Boolean = bounded(session, pairingTimeoutMillis) {
+        writeAll(channel, byteArrayOf(if (accepted) DECISION_ACCEPT else DECISION_DECLINE))
+        val peerDecision = readExactly(channel, DECISION_BYTES)[0]
+        if (peerDecision != DECISION_ACCEPT && peerDecision != DECISION_DECLINE) {
+            throw FluxShareError.SecurityFailure
+        }
+        accepted && peerDecision == DECISION_ACCEPT
+    }
+
+    /**
+     * Asks the user, bounded by [pairingTimeoutMillis].
+     *
+     * A prompt for a new device takes the single pending slot and a rate-limit
+     * token; a repair prompt for a peer this device already trusts does not,
+     * because it is part of a session the user initiated against a known peer.
+     */
+    private suspend fun promptPeer(
+        deviceId: DeviceId,
+        code: PairingCode,
+        reason: PairingReason,
+    ): Boolean {
+        if (reason != PairingReason.NEW_DEVICE) return ask(deviceId, code, reason)
+        if (!promptPending.compareAndSet(false, true)) throw FluxShareError.SecurityFailure
+        try {
+            if (!promptLimiter.tryAcquire()) throw FluxShareError.SecurityFailure
+            return ask(deviceId, code, reason)
+        } finally {
+            promptPending.set(false)
+        }
+    }
+
+    private suspend fun ask(
+        deviceId: DeviceId,
+        code: PairingCode,
+        reason: PairingReason,
+    ): Boolean =
+        withTimeoutOrNull(pairingTimeoutMillis) { confirmPairing(deviceId, code, reason) }
+            ?: throw FluxShareError.SecurityFailure
+
+    /**
+     * Runs [block] with a watchdog that closes [session] after [millis] and maps
+     * the resulting transport failure to [FluxShareError.SecurityFailure].
+     *
+     * Closing the session is the only reliable way to end a blocking transport
+     * read, which ignores coroutine cancellation.
+     */
+    private suspend fun <T> bounded(
+        session: TransportSession,
+        millis: Long,
+        block: suspend () -> T,
+    ): T = coroutineScope {
+        val expired = AtomicBoolean(false)
+        val watchdog = launch {
+            delay(millis)
+            expired.set(true)
+            runCatching { session.close() }
+        }
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (expired.get()) throw FluxShareError.SecurityFailure
+            throw e
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    private fun nextNonce(): ByteArray {
+        val nonce = nonceSource()
+        if (nonce.size != PairingCode.NONCE_BYTES) {
+            throw FluxShareError.SecurityFailure
+        }
+        return nonce
+    }
+
+    private suspend fun readExactly(channel: TlsChannel, size: Int): ByteArray {
+        val buffer = ByteArray(size)
+        var read = 0
+        while (read < size) {
+            val count = channel.read(buffer, read, size - read)
+            if (count < 0) throw FluxShareError.PeerUnavailable
+            if (count == 0) continue
+            read += count
+        }
+        return buffer
+    }
+
+    private suspend fun writeAll(channel: TlsChannel, bytes: ByteArray) {
+        channel.write(bytes, 0, bytes.size)
+    }
+
+    private fun message(state: Byte, payload: ByteArray): ByteArray {
+        val message = ByteArray(HEADER_BYTES + payload.size)
+        MAGIC.copyInto(message, 0)
+        message[MAGIC.size] = state
+        payload.copyInto(message, HEADER_BYTES)
+        return message
+    }
+
+    private fun requireMagic(message: ByteArray) {
+        if (!message.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
+            throw FluxShareError.SecurityFailure
+        }
+    }
+
+    private fun requireState(value: Byte): Byte {
+        if (value != STATE_KNOWN && value != STATE_UNKNOWN) {
+            throw FluxShareError.SecurityFailure
+        }
+        return value
     }
 
     private suspend fun handshakeWithTimeout(
@@ -230,10 +435,47 @@ class DefaultSessionSecurity(
         return true
     }
 
+    private class AuthenticatedPeer(
+        val deviceId: DeviceId,
+        val fingerprint: CertificateFingerprint,
+        val known: Boolean,
+    )
+
+    private class Exchange(
+        val clientState: Byte,
+        val serverState: Byte,
+        val clientNonce: ByteArray,
+        val serverNonce: ByteArray,
+    )
+
     companion object {
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS: Long = 15_000
 
         const val DEFAULT_PAIRING_TIMEOUT_MILLIS: Long = 120_000
+
+        /** Magic prefix of every pairing message. */
+        internal val MAGIC: ByteArray = "FXP1".toByteArray(Charsets.US_ASCII)
+
+        /** Bytes before the payload of M1 and M2: magic plus the state byte. */
+        private const val HEADER_BYTES: Int = 5
+
+        private const val DECISION_BYTES: Int = 1
+
+        internal const val STATE_UNKNOWN: Byte = 0
+
+        internal const val STATE_KNOWN: Byte = 1
+
+        internal const val DECISION_ACCEPT: Byte = 1
+
+        internal const val DECISION_DECLINE: Byte = 0
+
+        private val NONCE_RANDOM = SecureRandom()
+
+        internal fun randomNonce(): ByteArray =
+            ByteArray(PairingCode.NONCE_BYTES).also(NONCE_RANDOM::nextBytes)
+
+        internal fun sha256(bytes: ByteArray): ByteArray =
+            MessageDigest.getInstance("SHA-256").digest(bytes)
 
         /**
          * Builds the SSL context for one identity.

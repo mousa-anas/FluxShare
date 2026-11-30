@@ -24,19 +24,31 @@ class TrustDecisionTest {
             val serverTrust = InMemoryPeerTrustStore()
             val clientCodes = mutableListOf<PairingCode>()
             val serverCodes = mutableListOf<PairingCode>()
+            val clientReasons = mutableListOf<PairingReason>()
+            val serverReasons = mutableListOf<PairingReason>()
 
             val sessions = establish(
                 clientIdentity,
                 serverIdentity,
                 clientTrust = clientTrust,
                 serverTrust = serverTrust,
-                confirmClient = { _, code -> clientCodes += code; true },
-                confirmServer = { _, code -> serverCodes += code; true },
+                confirmClient = { _, code, reason ->
+                    clientCodes += code
+                    clientReasons += reason
+                    true
+                },
+                confirmServer = { _, code, reason ->
+                    serverCodes += code
+                    serverReasons += reason
+                    true
+                },
             )
 
             assertEquals(1, clientCodes.size)
             assertEquals(1, serverCodes.size)
             assertEquals(clientCodes.single(), serverCodes.single())
+            assertEquals(PairingReason.NEW_DEVICE, clientReasons.single())
+            assertEquals(PairingReason.NEW_DEVICE, serverReasons.single())
             assertTrue(Regex("[0-9]{3} [0-9]{3} [0-9]{4}").matches(clientCodes.single().display))
 
             assertEquals(
@@ -54,23 +66,24 @@ class TrustDecisionTest {
     }
 
     @Test
-    fun `declining pairing fails the session and no application data flows`() = runBlocking {
+    fun `declining pairing fails both sides with a security failure`() = runBlocking {
         withTimeout(30_000) {
             val clientIdentity = testIdentity("decline-client")
             val serverIdentity = testIdentity("decline-server")
             val serverTrust = InMemoryPeerTrustStore()
+            val clientTrust = InMemoryPeerTrustStore()
             val wire = MemoryWire()
 
             coroutineScope {
                 val serverSecurity = DefaultSessionSecurity(
                     serverIdentity,
                     serverTrust,
-                    { _, _ -> false },
+                    { _, _, _ -> false },
                 )
                 val clientSecurity = DefaultSessionSecurity(
                     clientIdentity,
-                    InMemoryPeerTrustStore(),
-                    { _, _ -> true },
+                    clientTrust,
+                    { _, _, _ -> true },
                 )
 
                 val serverDeferred = async { serverSecurity.acceptSecure(wire.server) }
@@ -79,16 +92,12 @@ class TrustDecisionTest {
 
                 assertTrue(serverResult is FluxShareResult.Failure, "Expected decline but was $serverResult")
                 assertEquals(FluxShareError.SecurityFailure, serverResult.error)
+                // The refusal is explicit in M4: the accepting side must see a
+                // SecurityFailure, never a bare PeerUnavailable.
+                assertTrue(clientResult is FluxShareResult.Failure, "Expected decline but was $clientResult")
+                assertEquals(FluxShareError.SecurityFailure, clientResult.error)
                 assertTrue(serverTrust.trustedPeers().isEmpty())
-
-                // The accepting side must not be able to read application data.
-                // It aborts without a TLS close_notify, so the client must see a
-                // truncated stream rather than a clean end of file.
-                val clientSession = clientResult.getOrFail()
-                assertFailsWith<FluxShareError.PeerUnavailable> {
-                    withTimeout(5_000) { clientSession.read(ByteArray(8)) }
-                }
-                clientSession.close()
+                assertTrue(clientTrust.trustedPeers().isEmpty())
             }
         }
     }
@@ -103,8 +112,8 @@ class TrustDecisionTest {
             val sessions = establish(
                 clientIdentity,
                 serverIdentity,
-                confirmClient = { _, _ -> prompts++; false },
-                confirmServer = { _, _ -> prompts++; false },
+                confirmClient = { _, _, _ -> prompts++; false },
+                confirmServer = { _, _, _ -> prompts++; false },
             )
 
             assertEquals(0, prompts)
@@ -133,12 +142,12 @@ class TrustDecisionTest {
                 val clientSecurity = DefaultSessionSecurity(
                     clientIdentity,
                     clientTrust,
-                    { _, _ -> clientPrompts++; true },
+                    { _, _, _ -> clientPrompts++; true },
                 )
                 val serverSecurity = DefaultSessionSecurity(
                     rotatedServer,
                     InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                    { _, _ -> serverPrompts++; true },
+                    { _, _, _ -> serverPrompts++; true },
                 )
 
                 val serverDeferred = async { serverSecurity.acceptSecure(wire.server) }
@@ -172,12 +181,12 @@ class TrustDecisionTest {
                 val serverSecurity = DefaultSessionSecurity(
                     serverIdentity,
                     InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
                 val clientSecurity = DefaultSessionSecurity(
                     clientIdentity,
                     InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
 
                 val serverDeferred = async { serverSecurity.acceptSecure(wire.server) }
@@ -203,7 +212,7 @@ class TrustDecisionTest {
             val clientSecurity = DefaultSessionSecurity(
                 identity = clientIdentity,
                 trustStore = InMemoryPeerTrustStore(),
-                confirmPairing = { _, _ -> prompts++; false },
+                confirmPairing = { _, _, _ -> prompts++; false },
                 promptLimiter = PairingPromptLimiter(maxPromptsPerMinute = 1, clockMillis = { now }),
             )
 
@@ -213,7 +222,7 @@ class TrustDecisionTest {
                 val serverSecurity = DefaultSessionSecurity(
                     serverIdentity,
                     InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
-                    { _, _ -> true },
+                    { _, _, _ -> true },
                 )
                 coroutineScope {
                     val serverDeferred = async { serverSecurity.acceptSecure(wire.server) }

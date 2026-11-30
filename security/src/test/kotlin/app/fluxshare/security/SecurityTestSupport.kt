@@ -53,8 +53,8 @@ internal suspend fun establish(
     serverTrust: PeerTrustStore = InMemoryPeerTrustStore(
         mapOf(clientIdentity.deviceId to clientIdentity.fingerprint),
     ),
-    confirmClient: suspend (DeviceId, PairingCode) -> Boolean = { _, _ -> true },
-    confirmServer: suspend (DeviceId, PairingCode) -> Boolean = { _, _ -> true },
+    confirmClient: suspend (DeviceId, PairingCode, PairingReason) -> Boolean = { _, _, _ -> true },
+    confirmServer: suspend (DeviceId, PairingCode, PairingReason) -> Boolean = { _, _, _ -> true },
     wire: MemoryWire = MemoryWire(),
     clientSecurity: DefaultSessionSecurity = DefaultSessionSecurity(
         clientIdentity,
@@ -111,6 +111,14 @@ internal class MemoryWire {
      * wire is lost.
      */
     fun severClientToServer() = aToB.sever()
+
+    fun severServerToClient() = bToA.sever()
+
+    /** Cuts both directions at once, as a dropped or jammed link would. */
+    fun sever() {
+        aToB.sever()
+        bToA.sever()
+    }
 
     private inner class Pipe {
         private val mutex = Mutex()

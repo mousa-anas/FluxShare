@@ -503,7 +503,7 @@ class SecureTransferTest {
         ): DefaultSessionSecurity = DefaultSessionSecurity(
             identity = identity,
             trustStore = trust,
-            confirmPairing = { _, _ ->
+            confirmPairing = { _, _, _ ->
                 prompts.incrementAndGet()
                 accept
             },
