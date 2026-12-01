@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.time.Duration
 
 plugins {
     `java-library`
@@ -18,4 +19,17 @@ kotlin {
 
 dependencies {
     api(project(":core"))
+    api(libs.kotlinx.coroutines.core)
+
+    testImplementation(kotlin("test"))
+    testImplementation(libs.kotlinx.coroutines.core)
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
+}
+
+tasks.test {
+    useJUnitPlatform()
+    maxHeapSize = "512m"
+    maxParallelForks = 1
+    timeout.set(Duration.ofMinutes(5))
 }

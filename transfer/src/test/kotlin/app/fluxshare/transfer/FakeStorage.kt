@@ -11,10 +11,15 @@ import java.io.ByteArrayOutputStream
 /**
  * In-memory [StorageProvider] that remembers every source and sink it handed
  * out and can throw platform-style exceptions on request.
+ *
+ * It follows the [FileSink] contract: content written to a sink only becomes a
+ * received file when that sink is committed, so [received] returns `null` for a
+ * file whose sink was abandoned or aborted. Colliding names are handed out as
+ * `name (1).ext`, like a real provider.
  */
 internal class FakeStorage : StorageProvider {
     private val contents = LinkedHashMap<String, ByteArray>()
-    private val sinks = LinkedHashMap<String, ByteArrayOutputStream>()
+    private val delivered = LinkedHashMap<String, ByteArray>()
 
     val openedSources = mutableListOf<FakeSource>()
     val createdSinks = mutableListOf<FakeSink>()
@@ -24,18 +29,35 @@ internal class FakeStorage : StorageProvider {
     var failRead: Exception? = null
     var failCreateSink: Exception? = null
     var failWrite: Exception? = null
+    var failCommit: Exception? = null
 
     fun addFile(handle: String, bytes: ByteArray) {
         contents[handle] = bytes
     }
 
-    fun received(handle: String): ByteArray? = synchronized(sinks) { sinks[handle]?.toByteArray() }
+    /** The bytes of a committed file, or `null` when nothing was delivered. */
+    fun received(handle: String): ByteArray? = synchronized(delivered) { delivered[handle]?.copyOf() }
+
+    /** Publishes [bytes] under a free name derived from [name], returning it. */
+    fun publish(name: String, bytes: ByteArray): String = synchronized(delivered) {
+        var candidate = name
+        var attempt = 0
+        while (delivered.containsKey(candidate)) {
+            attempt++
+            candidate = collisionName(name, attempt)
+        }
+        delivered[candidate] = bytes.copyOf()
+        candidate
+    }
 
     val allSourcesClosed: Boolean
         get() = openedSources.all { it.closed }
 
-    val allSinksClosed: Boolean
-        get() = createdSinks.all { it.closed }
+    val allSinksFinalized: Boolean
+        get() = createdSinks.all { it.committed || it.aborted }
+
+    val allSinksCommitted: Boolean
+        get() = createdSinks.isNotEmpty() && createdSinks.all { it.committed }
 
     override suspend fun openSource(file: TransferFile): FluxShareResult<FileSource> {
         failOpenSource?.let { throw it }
@@ -46,9 +68,23 @@ internal class FakeStorage : StorageProvider {
 
     override suspend fun createSink(file: TransferFile): FluxShareResult<FileSink> {
         failCreateSink?.let { throw it }
-        val out = ByteArrayOutputStream()
-        synchronized(sinks) { sinks[file.handle] = out }
-        return FluxShareResult.Success(FakeSink(file, out, failWrite).also { createdSinks += it })
+        val sink = FakeSink(
+            file = file,
+            failWrite = failWrite,
+            failCommit = { failCommit },
+            publish = ::publish,
+        )
+        createdSinks += sink
+        return FluxShareResult.Success(sink)
+    }
+
+    private fun collisionName(name: String, index: Int): String {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0) {
+            "${name.substring(0, dot)} ($index)${name.substring(dot)}"
+        } else {
+            "$name ($index)"
+        }
     }
 }
 
@@ -79,20 +115,51 @@ internal class FakeSource(
 
 internal class FakeSink(
     override val file: TransferFile,
-    private val out: ByteArrayOutputStream,
-    private val failWith: Exception? = null,
+    private val failWrite: Exception?,
+    private val failCommit: () -> Exception?,
+    private val publish: (String, ByteArray) -> String,
 ) : FileSink {
+    private val out = ByteArrayOutputStream()
+
     @Volatile
-    var closed: Boolean = false
+    var committed: Boolean = false
         private set
 
+    @Volatile
+    var aborted: Boolean = false
+        private set
+
+    /** The file as finally stored; `null` until [commit] succeeds. */
+    @Volatile
+    var finalFile: TransferFile? = null
+        private set
+
+    /** Everything written so far, committed or not. */
+    val bytes: ByteArray
+        get() = synchronized(out) { out.toByteArray() }
+
     override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
-        check(!closed) { "Sink for ${file.name} is already closed" }
-        failWith?.let { throw it }
-        out.write(buffer, offset, length)
+        check(!committed && !aborted) { "Sink for ${file.name} is already finalized" }
+        failWrite?.let { throw it }
+        synchronized(out) { out.write(buffer, offset, length) }
     }
 
-    override suspend fun close() {
-        closed = true
+    override suspend fun commit(): FluxShareResult<TransferFile> {
+        if (committed) return FluxShareResult.Success(requireNotNull(finalFile))
+        if (aborted) return FluxShareResult.Failure(FluxShareError.StorageUnavailable)
+        failCommit()?.let { throw it }
+
+        val content = bytes
+        val name = publish(file.name, content)
+        val stored = file.copy(handle = name, name = name, sizeBytes = content.size.toLong())
+        finalFile = stored
+        committed = true
+        return FluxShareResult.Success(stored)
+    }
+
+    override suspend fun abort() {
+        // A committed file is already delivered; aborting it is a no-op.
+        if (committed) return
+        aborted = true
     }
 }

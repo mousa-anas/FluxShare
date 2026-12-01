@@ -69,6 +69,16 @@ See [`security/README.md`](security/README.md) for the threat model and design.
 
 Focused JVM tests live in `protocol/src/test`, `transport/src/test`, `security/src/test` and `transfer/src/test` and run with `./gradlew :protocol:test :transport:test :security:test :transfer:test`.
 
+## Phase 4a: storage semantics (JVM)
+
+The `:storage` module now has a two-phase sink, a name sanitizer and a `java.nio` directory provider. Android SAF comes later (M4b); this phase is JVM only.
+
+- **A sink is not a file.** `FileSink` no longer has `close()`. Content is staged and only becomes visible when `commit()` succeeds; `abort()` throws the staged content away. A sink that was neither committed nor aborted must never leave a visible final file. Both calls are idempotent, release their resources, and `abort()` after `commit()` is a no-op. `commit()` returns the `TransferFile` as finally stored, because the name can change.
+- **Per-file commit.** `TransferReceiver` commits each file after its size and SHA-256 (and the manifest digest) are verified, before it sends `TRANSFER_COMPLETE`. Files committed earlier in a transfer stay when a later file fails; only the in-progress file is aborted, on every failure, timeout, disconnect, end of stream, cancellation and protocol violation. The abort runs under `NonCancellable` so cleanup still happens in an already cancelled coroutine, and an abort error never masks the original failure. A zero-byte file is committed as an empty file.
+- **`LocalDirectoryStorageProvider`.** Files are staged in `<final name>.part` in the destination directory (`CREATE_NEW`, so two sinks for the same name get distinct temporary files), forced to disk with `FileChannel.force(true)`, then moved to the final name without replacing anything (`Files.move` without `REPLACE_EXISTING`, `ATOMIC_MOVE` where supported). A taken name becomes `name (1).ext`, `name (2).ext`, ... up to a bound, after which the commit fails with `StorageUnavailable`. Resolved paths must stay directly in the root, and a symlink at the target is never followed. The provider is root-bound for sending too: a handle outside the root, or a symlink, is refused. Blocking I/O runs on an injectable `Dispatchers.IO`, and `IOException`s are mapped to `StorageUnavailable`.
+- **File names.** `FileNameSanitizer` uses a replace-and-continue policy: NFC normalization, trim leading/trailing spaces and dots, replace path separators, NUL, control characters and `< > : " | ? *` with `_`, collapse `..`, prefix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) with `_`, and cut to 255 UTF-8 bytes while keeping the extension. Only a name with nothing usable left is rejected.
+- **Not covered:** Android SAF/content URIs (M4b), resume, and deleting an abandoned `.part` file without calling `abort()`.
+
 ## License
 
 MIT License

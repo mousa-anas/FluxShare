@@ -93,7 +93,7 @@ class TransferReceiverTest {
                 assertEquals(3011L, progress.last().bytesTransferred)
                 assertEquals(3011L, progress.last().totalBytes)
                 assertEquals(1f, progress.last().fraction)
-                assertTrue(storage.allSinksClosed)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -160,8 +160,9 @@ class TransferReceiverTest {
                 peer.await()
 
                 assertEquals(TransferState.FAILED, progress.last().state)
-                assertContentEquals(payload, storage.received("file.bin"))
-                assertTrue(storage.allSinksClosed)
+                assertNull(storage.received("file.bin"), "an aborted sink must not deliver a file")
+                assertTrue(storage.createdSinks.single().aborted)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -199,7 +200,7 @@ class TransferReceiverTest {
                         .toList()
                 }
                 peer.await()
-                assertTrue(storage.allSinksClosed)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -232,8 +233,10 @@ class TransferReceiverTest {
 
                 assertEquals(TransferState.FAILED, progress.last().state)
                 assertTrue(progress.none { it.state == TransferState.COMPLETED })
-                assertEquals(400, storage.received("file.bin")!!.size)
-                assertTrue(storage.allSinksClosed)
+                assertEquals(400, storage.createdSinks.single().bytes.size)
+                assertNull(storage.received("file.bin"), "a partial file must not be visible")
+                assertTrue(storage.createdSinks.single().aborted)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -267,7 +270,7 @@ class TransferReceiverTest {
                         .toList()
                 }
                 peer.await()
-                assertTrue(storage.allSinksClosed)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -297,7 +300,7 @@ class TransferReceiverTest {
                         .toList()
                 }
                 peer.await()
-                assertTrue(storage.createdSinks.all { it.closed })
+                assertTrue(storage.createdSinks.all { it.aborted })
             } finally {
                 listener.close()
             }
@@ -327,7 +330,7 @@ class TransferReceiverTest {
                         .toList()
                 }
                 peer.await()
-                assertTrue(storage.allSinksClosed)
+                assertTrue(storage.allSinksFinalized)
             } finally {
                 listener.close()
             }
@@ -454,7 +457,9 @@ class TransferReceiverTest {
                 peer.await()
 
                 assertEquals(TransferState.FAILED, progress.last().state)
-                assertTrue(storage.allSinksClosed, "a failed write must still close the sink")
+                assertTrue(storage.allSinksFinalized, "a failed write must still abort the sink")
+                assertTrue(storage.createdSinks.single().aborted)
+                assertNull(storage.received("file.bin"))
             } finally {
                 listener.close()
             }
@@ -684,12 +689,200 @@ class TransferReceiverTest {
                 withTimeout(10_000) { sawData.await() }
                 collector.cancelAndJoin()
                 withTimeout(5_000) {
-                    while (!storage.allSinksClosed) delay(10)
+                    while (!storage.allSinksFinalized) delay(10)
                 }
                 peer.await()
 
                 assertTrue(progress.none { it.state == TransferState.COMPLETED })
-                assertEquals(1024, storage.received("payload.bin")!!.size)
+                assertNull(storage.received("payload.bin"), "a cancelled transfer delivers no file")
+                assertTrue(storage.createdSinks.single().aborted)
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `every file is committed before TRANSFER_COMPLETE is sent`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val first = patterned(100, seed = 1)
+            val second = patterned(2_000, seed = 2)
+            val manifest = manifestOf(
+                entryOf("first.bin", first.size.toLong()),
+                entryOf("second.bin", second.size.toLong()),
+            )
+            try {
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, first)
+                    remote.sendBytes(1, second)
+                    remote.expectFrame<FluxFrame.TransferComplete>()
+                    // The confirmation is written after the commits, so by the
+                    // time the sender sees it both files must already be stored.
+                    assertTrue(
+                        storage.allSinksCommitted,
+                        "a file was not committed before TRANSFER_COMPLETE",
+                    )
+                    assertContentEquals(first, storage.received("first.bin"))
+                    assertContentEquals(second, storage.received("second.bin"))
+                }
+
+                val progress = TransferReceiver(storage, passThroughSecurity())
+                    .receive(listener) { TransferDecision.Accept }
+                    .toList()
+                peer.await()
+
+                assertEquals(TransferState.COMPLETED, progress.last().state)
+                assertEquals(2, storage.createdSinks.size)
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `commit failure fails the transfer and aborts the in-progress sink`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage().apply { failCommit = IOException("disk full") }
+            val payload = patterned(128, seed = 4)
+            val manifest = manifestOf(entryOf("file.bin", payload.size.toLong()))
+            try {
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, payload)
+                    val error = remote.expectFrame<FluxFrame.Error>()
+                    assertEquals(ProtocolErrorCode.TRANSFER_FAILED, error.code)
+                }
+
+                val progress = mutableListOf<TransferProgress>()
+                assertFailsWith<FluxShareError.StorageUnavailable> {
+                    TransferReceiver(storage, passThroughSecurity())
+                        .receive(listener) { TransferDecision.Accept }
+                        .collect { progress += it }
+                }
+                peer.await()
+
+                assertEquals(TransferState.FAILED, progress.last().state)
+                assertTrue(progress.none { it.state == TransferState.COMPLETED })
+                assertTrue(storage.createdSinks.single().aborted)
+                assertNull(storage.received("file.bin"), "a failed commit must not deliver a file")
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `earlier committed files stay when a later file fails`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val first = patterned(512, seed = 5)
+            val second = patterned(512, seed = 6)
+            val manifest = manifestOf(
+                entryOf("first.bin", first.size.toLong()),
+                entryOf("second.bin", second.size.toLong()),
+            )
+            try {
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, first)
+                    remote.sendBytes(1, second, digest = ByteArray(32) { 0x5A })
+                    val error = remote.expectFrame<FluxFrame.Error>()
+                    assertEquals(ProtocolErrorCode.CHECKSUM_MISMATCH, error.code)
+                }
+
+                assertFailsWith<FluxShareError.Unexpected> {
+                    TransferReceiver(storage, passThroughSecurity())
+                        .receive(listener) { TransferDecision.Accept }
+                        .toList()
+                }
+                peer.await()
+
+                // Per-file commit: the first file is a delivery, the second is not.
+                assertContentEquals(first, storage.received("first.bin"))
+                assertNull(storage.received("second.bin"))
+                assertTrue(storage.createdSinks[0].committed)
+                assertTrue(storage.createdSinks[1].aborted)
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a zero byte file is committed as an empty file`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val manifest = manifestOf(entryOf("empty.txt", 0))
+            try {
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, ByteArray(0))
+                    remote.expectFrame<FluxFrame.TransferComplete>()
+                }
+
+                TransferReceiver(storage, passThroughSecurity())
+                    .receive(listener) { TransferDecision.Accept }
+                    .toList()
+                peer.await()
+
+                assertEquals(0, storage.received("empty.txt")!!.size)
+                assertTrue(storage.createdSinks.single().committed)
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a sender cancel in the middle of a file aborts the sink`() = runBlocking {
+        withTimeout(20_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess("listen")
+            val storage = FakeStorage()
+            val manifest = manifestOf(entryOf("file.bin", 1_000))
+            try {
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.stream.write(FluxFrame.Data(0, 0L, patterned(400, seed = 9)))
+                    // A cancelled sender tells the peer and stops mid-file.
+                    remote.stream.write(
+                        FluxFrame.Error(ProtocolErrorCode.TRANSFER_FAILED, "sender cancelled"),
+                    )
+                    remote.drain()
+                }
+
+                val progress = mutableListOf<TransferProgress>()
+                assertFailsWith<FluxShareError> {
+                    TransferReceiver(storage, passThroughSecurity())
+                        .receive(listener) { TransferDecision.Accept }
+                        .collect { progress += it }
+                }
+                peer.await()
+
+                assertEquals(TransferState.FAILED, progress.last().state)
+                assertTrue(progress.none { it.state == TransferState.COMPLETED })
+                assertTrue(storage.createdSinks.single().aborted)
+                assertNull(storage.received("file.bin"))
             } finally {
                 listener.close()
             }

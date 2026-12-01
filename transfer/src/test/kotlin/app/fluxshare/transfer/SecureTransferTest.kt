@@ -11,6 +11,7 @@ import app.fluxshare.security.DeviceIdentity
 import app.fluxshare.security.InMemoryPeerTrustStore
 import app.fluxshare.security.SecureSession
 import app.fluxshare.security.SessionSecurity
+import app.fluxshare.storage.LocalDirectoryStorageProvider
 import app.fluxshare.storage.StorageProvider
 import app.fluxshare.storage.TransferFile
 import app.fluxshare.transport.Transport
@@ -27,13 +28,17 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -44,6 +49,9 @@ import kotlin.test.fail
  * plaintext peers still work; these tests cover the secure path itself.
  */
 class SecureTransferTest {
+
+    @TempDir
+    lateinit var directory: Path
 
     @Test
     fun `first transfer pairs both devices and the second prompts nobody`() = runBlocking {
@@ -372,8 +380,11 @@ class SecureTransferTest {
                 assertTrue(
                     senderOutcome.getOrNull().orEmpty().none { it.state == TransferState.COMPLETED },
                 )
-                assertTrue(receiverStorage.allSinksClosed)
-                assertTrue((receiverStorage.received("payload.bin")?.size ?: 0) < payload.size)
+                assertTrue(receiverStorage.allSinksFinalized)
+                assertNull(
+                    receiverStorage.received("payload.bin"),
+                    "a truncated transfer must not deliver a file",
+                )
                 assertTrue(senderStorage.allSourcesClosed)
             } finally {
                 listener.close()
@@ -470,11 +481,11 @@ class SecureTransferTest {
                 assertTrue(progress.none { it.state == TransferState.COMPLETED })
                 assertTrue(senderStorage.allSourcesClosed)
                 withTimeout(10_000) {
-                    while (!receiverStorage.allSinksClosed) delay(10)
+                    while (!receiverStorage.allSinksFinalized) delay(10)
                 }
-                assertTrue(
-                    (receiverStorage.received("payload.bin")?.size ?: 0) < payload.size,
-                    "the receiver must not have the whole file",
+                assertNull(
+                    receiverStorage.received("payload.bin"),
+                    "a cancelled transfer must not deliver a file",
                 )
             } finally {
                 listener.close()
@@ -518,6 +529,50 @@ class SecureTransferTest {
     }
 
     // --- helpers -----------------------------------------------------------
+
+    @Test
+    fun `an end-to-end transfer writes verified bytes into a real directory`() = runBlocking {
+        withTimeout(60_000) {
+            val sender = node("directory-sender")
+            val receiver = node("directory-receiver")
+            val alpha = patterned(50_000, seed = 31)
+            val senderStorage = FakeStorage().apply {
+                addFile("alpha", alpha)
+                addFile("empty", ByteArray(0))
+            }
+            val receiverStorage = LocalDirectoryStorageProvider(directory)
+            val files = listOf(
+                TransferFile("alpha", "alpha.bin", alpha.size.toLong()),
+                TransferFile("empty", "empty.txt", 0, "text/plain"),
+            )
+            val listener = TcpTransport().listen(0).requireSuccess("listen")
+            try {
+                val receiving = async(Dispatchers.IO) {
+                    TransferReceiver(receiverStorage, receiver.security())
+                        .receive(listener) { incoming ->
+                            assertEquals(sender.identity.deviceId, incoming.peer.id)
+                            TransferDecision.Accept
+                        }
+                        .toList()
+                }
+                val sending = engine(sender, senderStorage, listener.endpoint.port)
+                    .execute(request(receiver, files))
+                    .toList()
+                val received = receiving.await()
+
+                assertEquals(TransferState.COMPLETED, sending.last().state)
+                assertEquals(TransferState.COMPLETED, received.last().state)
+                assertContentEquals(alpha, Files.readAllBytes(directory.resolve("alpha.bin")))
+                assertEquals(0L, Files.size(directory.resolve("empty.txt")))
+                val stored = Files.list(directory).use { stream ->
+                    stream.map { it.fileName.toString() }.sorted().toList()
+                }
+                assertEquals(listOf("alpha.bin", "empty.txt"), stored)
+            } finally {
+                listener.close()
+            }
+        }
+    }
 
     private class Node(
         val identity: DeviceIdentity,

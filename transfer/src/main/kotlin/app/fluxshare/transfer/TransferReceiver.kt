@@ -52,9 +52,16 @@ import java.util.concurrent.atomic.AtomicReference
  * Every file is streamed into a [FileSink] from the [StorageProvider] while its
  * SHA-256 digest is computed, and the digest is compared with the sender's
  * `FILE_DIGEST` (and the manifest digest when the sender supplied one). A
- * mismatch sends `ERROR(CHECKSUM_MISMATCH)` and fails the transfer. After all
- * files are verified the receiver sends `TRANSFER_COMPLETE`, then closes the
- * session.
+ * mismatch sends `ERROR(CHECKSUM_MISMATCH)` and fails the transfer. Once a file
+ * is verified it is committed through [FileSink.commit]; after all files are
+ * committed the receiver sends `TRANSFER_COMPLETE`, then closes the session.
+ *
+ * Committing is per file and happens before `TRANSFER_COMPLETE`, so a file the
+ * user has already received is never lost because a later file fails: files
+ * committed earlier in the same transfer stay, and only the file being written
+ * when the transfer fails is discarded. Every failure, timeout, disconnect,
+ * end of stream or protocol violation aborts the in-progress sink, so an
+ * unfinished file is never visible under its final name.
  *
  * Waiting is bounded: [handshakeTimeoutMillis] covers `HELLO`/`MANIFEST` and
  * [dataIdleTimeoutMillis] covers each wait for the next frame *and* every frame
@@ -64,8 +71,8 @@ import java.util.concurrent.atomic.AtomicReference
  * fails with [FluxShareError.PeerUnavailable].
  *
  * Cancelling the collecting coroutine closes the listener, which unblocks a
- * pending accept, and closes any open session and sink. Partial files are not
- * deleted because [StorageProvider] has no delete operation.
+ * pending accept, and closes any open session; the in-progress sink is aborted
+ * under [NonCancellable], so no partial file is left as a final file.
  *
  * **Security:** the accepted session is authenticated and encrypted by
  * [security] before any frame is read, and the `HELLO` device id must equal the
@@ -220,7 +227,8 @@ class TransferReceiver(
                         return@launch
                     } finally {
                         withContext(NonCancellable) {
-                            sinkRef.get()?.let { sink -> runCatching { sink.close() } }
+                            // Abort must never mask the original failure.
+                            sinkRef.get()?.let { sink -> runCatching { sink.abort() } }
                             sinkRef.set(null)
                             sessionRef.get()?.let { session -> runCatching { session.close() } }
                             sessionRef.set(null)
@@ -387,7 +395,16 @@ class TransferReceiver(
                         }
                     }
 
-                    storageCall { target.close() }
+                    // The file is delivered only now. A failed commit fails
+                    // the transfer with the mapped storage error, before the
+                    // sender is told the transfer completed.
+                    when (val committed = storageCall { target.commit() }) {
+                        is FluxShareResult.Success -> Unit
+                        is FluxShareResult.Failure -> throw ReceiverFailure(
+                            committed.error,
+                            ProtocolErrorCode.TRANSFER_FAILED,
+                        )
+                    }
                     sink = null
                     sinkRef.set(null)
                     index++
