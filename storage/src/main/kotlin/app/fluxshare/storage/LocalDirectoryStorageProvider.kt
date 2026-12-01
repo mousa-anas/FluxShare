@@ -9,25 +9,44 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.ThreadLocalRandom
 
 /**
  * JVM-only [StorageProvider] that stores files as plain files in one directory.
  *
- * **Receiving.** A sink writes into a temporary `<final>.part` file created in
- * the same directory with `CREATE_NEW`, so an unfinished file is never visible
- * under its final name. `commit()` forces the content to disk
- * ([FileChannel.force]), closes it, then moves the `.part` file to its final
- * name without replacing anything (`Files.move` without `REPLACE_EXISTING`,
- * with `ATOMIC_MOVE` where the file system supports it). A name that is
- * already taken becomes `name (1).ext`, `name (2).ext`, ... up to
- * [maxCollisionAttempts]; beyond that the commit fails with
- * [FluxShareError.StorageUnavailable]. `abort()` deletes the `.part` file.
+ * **Receiving.** A sink writes into a short, randomly named
+ * `.fluxshare-<16 hex>.part` file created in the same directory with
+ * `CREATE_NEW`, so an unfinished file is never visible under its final name and
+ * the temporary name never depends on the (possibly 255-byte) final name.
+ * `commit()` forces the content to disk ([FileChannel.force]), closes it, then
+ * publishes it:
+ *
+ * 1. The candidate final name is reserved atomically with `CREATE_NEW`, so
+ *    exactly one committer can hold a name. A name that already exists — a
+ *    file, a directory or a symbolic link — makes `CREATE_NEW` fail and the
+ *    next candidate is tried; a symlink is therefore never followed, and a
+ *    second committer can never take a name that is already reserved.
+ * 2. The `.part` file is moved over that reservation with `REPLACE_EXISTING`
+ *    (`ATOMIC_MOVE` where the file system supports it). Replacing is safe
+ *    precisely because the reservation is empty and ours.
+ *
+ * A taken name becomes `name (1).ext`, `name (2).ext`, ... up to
+ * [maxCollisionAttempts], with the base shortened so the result still fits
+ * [FileNameSanitizer.MAX_NAME_BYTES]; beyond that the commit fails with
+ * [FluxShareError.StorageUnavailable]. A move that fails after the reservation
+ * deletes the placeholder and the temporary file. `abort()` deletes the
+ * temporary file.
+ *
+ * A crash after the reservation and before the move can leave an empty
+ * placeholder under the final name; committing again then picks the next
+ * `name (n).ext` instead of overwriting it.
  *
  * **Sending.** `file.handle` is either an absolute path or a path relative to
  * the root. This provider is root-bound: a handle that resolves outside [root]
@@ -38,13 +57,24 @@ import java.nio.file.StandardOpenOption
  * `IOException` (no space, permission, deleted root, ...) becomes
  * [FluxShareError.StorageUnavailable]; no platform exception escapes.
  * Cleanup runs under [NonCancellable], so aborting from an already cancelled
- * coroutine still removes the `.part` file.
+ * coroutine still removes the temporary file.
  */
-class LocalDirectoryStorageProvider(
+class LocalDirectoryStorageProvider internal constructor(
     root: Path,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val maxCollisionAttempts: Int = DEFAULT_MAX_COLLISION_ATTEMPTS,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val maxCollisionAttempts: Int,
+    private val moveFile: (source: Path, target: Path) -> Unit,
 ) : StorageProvider {
+
+    /**
+     * @param ioDispatcher dispatcher for every blocking file operation.
+     * @param maxCollisionAttempts how many `name (n).ext` alternatives are tried.
+     */
+    constructor(
+        root: Path,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        maxCollisionAttempts: Int = DEFAULT_MAX_COLLISION_ATTEMPTS,
+    ) : this(root, ioDispatcher, maxCollisionAttempts, ::moveReplacing)
 
     /** Absolute, normalized root directory; every file lives directly in it. */
     val root: Path = root.toAbsolutePath().normalize()
@@ -82,7 +112,7 @@ class LocalDirectoryStorageProvider(
         }
         return withContext(ioDispatcher) {
             try {
-                val created = createTemporary(name)
+                val created = createTemporary()
                     ?: return@withContext FluxShareResult.Failure(FluxShareError.StorageUnavailable)
                 FluxShareResult.Success(
                     LocalDirectorySink(
@@ -92,6 +122,7 @@ class LocalDirectoryStorageProvider(
                         channel = created.channel,
                         ioDispatcher = ioDispatcher,
                         maxCollisionAttempts = maxCollisionAttempts,
+                        moveFile = moveFile,
                     ),
                 )
             } catch (e: Exception) {
@@ -103,14 +134,15 @@ class LocalDirectoryStorageProvider(
     private class TemporaryFile(val path: Path, val channel: FileChannel)
 
     /**
-     * Creates a fresh `<name>.part` with `CREATE_NEW`, so a concurrent sink for
-     * the same final name always gets its own temporary file.
+     * Creates a fresh, short, randomly named staging file with `CREATE_NEW`.
+     *
+     * The name is independent of the final name so a 255-byte file name cannot
+     * push the temporary file past the file-system limit.
      */
-    private fun createTemporary(name: String): TemporaryFile? {
+    private fun createTemporary(): TemporaryFile? {
         var attempt = 0
         while (attempt < maxCollisionAttempts) {
-            val candidate = "$name${if (attempt == 0) "" else ".$attempt"}.part"
-            val path = insideRoot(candidate)
+            val path = insideRoot(temporaryName())
             try {
                 val channel = FileChannel.open(
                     path,
@@ -123,6 +155,16 @@ class LocalDirectoryStorageProvider(
             }
         }
         return null
+    }
+
+    /** `.fluxshare-<16 random hex digits>.part` */
+    private fun temporaryName(): String {
+        val random = ThreadLocalRandom.current()
+        val builder = StringBuilder(2 + 8 + 16 + 5)
+        builder.append(".fluxshare-")
+        repeat(16) { builder.append(HEX[random.nextInt(HEX.length)]) }
+        builder.append(".part")
+        return builder.toString()
     }
 
     /** Resolves [name] inside the root, refusing anything that would escape it. */
@@ -154,6 +196,22 @@ class LocalDirectoryStorageProvider(
     companion object {
         /** How many `name (n).ext` alternatives are tried before giving up. */
         const val DEFAULT_MAX_COLLISION_ATTEMPTS: Int = 1_000
+
+        private const val HEX = "0123456789abcdef"
+
+        /** Replaces [target], which only ever holds this commit's reservation. */
+        private fun moveReplacing(source: Path, target: Path) {
+            try {
+                Files.move(
+                    source,
+                    target,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (e: AtomicMoveNotSupportedException) {
+                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
     }
 }
 
@@ -181,7 +239,7 @@ private class LocalDirectorySource(
 }
 
 /**
- * Stages content in a `.part` file and publishes it as a final file on
+ * Stages content in a temporary file and publishes it under a final name on
  * [commit].
  *
  * State is guarded by a plain lock because the transitions are brief and never
@@ -195,6 +253,7 @@ private class LocalDirectorySink(
     channel: FileChannel,
     private val ioDispatcher: CoroutineDispatcher,
     private val maxCollisionAttempts: Int,
+    private val moveFile: (source: Path, target: Path) -> Unit,
 ) : FileSink {
 
     private val channel: FileChannel? = channel
@@ -241,8 +300,9 @@ private class LocalDirectorySink(
             try {
                 target?.force(true)
                 target?.close()
-                // The move is not cancellable half-way: a cancelled commit would
-                // otherwise leave the .part file behind with no way to know.
+                // Publishing is never cancelled half-way: a cancelled commit
+                // could otherwise leave a reserved placeholder or a .part file
+                // behind with no way to know.
                 withContext(NonCancellable) {
                     publish()
                 }
@@ -268,46 +328,61 @@ private class LocalDirectorySink(
         }
     }
 
-    /** Moves the `.part` file to the first unused `name (n).ext`. */
+    /**
+     * Reserves the first free candidate name and moves the staged file onto it.
+     *
+     * The reservation is what makes the final file exclusive: `CREATE_NEW`
+     * fails for any existing entry (including a symbolic link, which it never
+     * follows), so two concurrent commits can never both hold the same name.
+     */
     private fun publish(): FluxShareResult<TransferFile> {
         var attempt = 0
         while (attempt < maxCollisionAttempts) {
             val candidate = if (attempt == 0) finalName else collisionName(finalName, attempt)
             val target = directory.resolve(candidate).normalize()
             if (target.parent != directory) {
-                return FluxShareResult.Failure(FluxShareError.StorageUnavailable)
+                return failed()
             }
-            // Never overwrite, and never follow a symlink at the destination.
-            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                try {
-                    move(temporaryPath, target)
-                    val stored = file.copy(handle = target.toString(), name = candidate)
-                    synchronized(lock) {
-                        state = State.Committed
-                        storedFile = stored
-                    }
-                    return FluxShareResult.Success(stored)
-                } catch (e: FileAlreadyExistsException) {
-                    // Another sink took the name between the check and the move.
-                } catch (e: Exception) {
-                    discardTemporaryQuietly()
-                    synchronized(lock) { state = State.Aborted }
-                    return FluxShareResult.Failure(FluxShareError.StorageUnavailable)
-                }
+
+            try {
+                Files.newByteChannel(
+                    target,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.CREATE_NEW,
+                ).close()
+            } catch (e: FileAlreadyExistsException) {
+                // Taken by an earlier commit or by an unrelated file.
+                attempt++
+                continue
+            } catch (e: Exception) {
+                // A reservation that fails for another reason (permissions, no
+                // space) leaves nothing behind.
+                return failed()
             }
-            attempt++
+
+            try {
+                moveFile(temporaryPath, target)
+            } catch (e: Exception) {
+                // The reservation is only a placeholder: remove it along with
+                // the staged file so a failed commit leaves no trace.
+                runCatching { Files.deleteIfExists(target) }
+                return failed()
+            }
+
+            val stored = file.copy(handle = target.toString(), name = candidate)
+            synchronized(lock) {
+                state = State.Committed
+                storedFile = stored
+            }
+            return FluxShareResult.Success(stored)
         }
+        return failed()
+    }
+
+    private fun failed(): FluxShareResult<TransferFile> {
         discardTemporaryQuietly()
         synchronized(lock) { state = State.Aborted }
         return FluxShareResult.Failure(FluxShareError.StorageUnavailable)
-    }
-
-    private fun move(source: Path, target: Path) {
-        try {
-            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(source, target)
-        }
     }
 
     private fun discardTemporaryQuietly() {
@@ -315,13 +390,42 @@ private class LocalDirectorySink(
         runCatching { Files.deleteIfExists(temporaryPath) }
     }
 
-    /** "name.ext" + 1 -> "name (1).ext"; an extension-less name stays clean. */
+    /**
+     * "name.ext" + 1 -> "name (1).ext", shortening the base so the whole name
+     * still fits [FileNameSanitizer.MAX_NAME_BYTES]. " (1)" is kept even when
+     * that means cutting more of the base.
+     */
     private fun collisionName(name: String, index: Int): String {
+        val suffix = " ($index)"
+        val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
         val dot = name.lastIndexOf('.')
-        return if (dot > 0) {
-            "${name.substring(0, dot)} ($index)${name.substring(dot)}"
-        } else {
-            "$name ($index)"
+        val hasExtension = dot > 0
+        val stem = if (hasExtension) name.substring(0, dot) else name
+        val extension = if (hasExtension) name.substring(dot) else ""
+        val extensionBytes = extension.toByteArray(Charsets.UTF_8).size
+
+        val budget = FileNameSanitizer.MAX_NAME_BYTES - suffixBytes - extensionBytes
+        if (budget <= 0) {
+            // A pathological extension: keep the suffix and drop the extension.
+            return prefixByBytes(name, FileNameSanitizer.MAX_NAME_BYTES - suffixBytes) + suffix
         }
+        return prefixByBytes(stem, budget) + suffix + extension
+    }
+
+    /** The longest prefix of [value] that fits in [maxBytes] UTF-8 bytes. */
+    private fun prefixByBytes(value: String, maxBytes: Int): String {
+        var bytes = 0
+        var index = 0
+        val builder = StringBuilder()
+        while (index < value.length) {
+            val codePoint = value.codePointAt(index)
+            val piece = String(Character.toChars(codePoint))
+            val size = piece.toByteArray(Charsets.UTF_8).size
+            if (bytes + size > maxBytes) break
+            builder.append(piece)
+            bytes += size
+            index += Character.charCount(codePoint)
+        }
+        return builder.toString().trimEnd { it == ' ' || it == '.' }
     }
 }

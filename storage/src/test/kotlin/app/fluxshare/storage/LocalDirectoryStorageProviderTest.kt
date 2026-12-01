@@ -4,6 +4,8 @@ import app.fluxshare.core.FluxShareError
 import app.fluxshare.core.FluxShareResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -12,8 +14,11 @@ import kotlinx.coroutines.yield
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -77,7 +82,9 @@ class LocalDirectoryStorageProviderTest {
         val sink = newSink("draft.bin", 128)
         sink.write(patterned(128))
 
-        assertEquals(listOf("draft.bin.part"), entries())
+        assertEquals(1, entries().size)
+        assertTrue(entries().single().startsWith(".fluxshare-"), entries().single())
+        assertTrue(entries().single().endsWith(".part"))
         sink.abort()
 
         assertTrue(entries().isEmpty(), "abort left ${entries()}")
@@ -200,9 +207,10 @@ class LocalDirectoryStorageProviderTest {
         val sink = newSink("forgotten.bin")
         sink.write(patterned(16))
 
-        // Abandoning the sink is a leak, but the .part file is not the final file.
+        // Abandoning the sink is a leak, but the staged file is not the final file.
         assertFalse(Files.exists(root.resolve("forgotten.bin")))
-        assertTrue(Files.exists(root.resolve("forgotten.bin.part")))
+        assertEquals(1, entries().size, "the sink must stage exactly one file")
+        assertTrue(entries().single().endsWith(".part"))
 
         sink.abort()
         assertTrue(entries().isEmpty())
@@ -271,6 +279,96 @@ class LocalDirectoryStorageProviderTest {
             )
         } finally {
             Files.deleteIfExists(outside)
+        }
+    }
+
+    @Test
+    fun `a move failure after reservation leaves no placeholder and no temp file`() = runBlocking {
+        val broken = LocalDirectoryStorageProvider(root, Dispatchers.IO, 10) { _, _ ->
+            throw IOException("simulated move failure")
+        }
+        val created = broken.createSink(TransferFile("kept.bin", "kept.bin", 5))
+        val sink = (created as FluxShareResult.Success).value
+        sink.write("hello".toByteArray())
+
+        val committed = sink.commit()
+
+        assertEquals(FluxShareError.StorageUnavailable, (committed as FluxShareResult.Failure).error)
+        assertTrue(entries().isEmpty(), "a failed commit left ${entries()}")
+    }
+
+    @Test
+    fun `255 and 251 byte names are received and collisions stay within the limit`() = runBlocking {
+        val name255 = "a".repeat(251) + ".txt"
+        val first = store(name255, "one".toByteArray())
+        assertEquals(255, first.name.toByteArray(Charsets.UTF_8).size)
+        assertEquals(name255, first.name)
+
+        val collided = store(name255, "two".toByteArray())
+        assertTrue(collided.name.endsWith(" (1).txt"), collided.name)
+        assertTrue(collided.name.toByteArray(Charsets.UTF_8).size <= 255)
+        assertEquals(255, collided.name.toByteArray(Charsets.UTF_8).size)
+        assertTrue(collided.name != first.name)
+        assertContentEquals("one".toByteArray(), Files.readAllBytes(root.resolve(first.name)))
+        assertContentEquals("two".toByteArray(), Files.readAllBytes(root.resolve(collided.name)))
+
+        val name251 = "b".repeat(247) + ".txt"
+        val short = store(name251, "three".toByteArray())
+        assertEquals(251, short.name.toByteArray(Charsets.UTF_8).size)
+        val shortCollision = store(name251, "four".toByteArray())
+        assertTrue(shortCollision.name.endsWith(" (1).txt"))
+        assertTrue(shortCollision.name.toByteArray(Charsets.UTF_8).size <= 255)
+        assertContentEquals("three".toByteArray(), Files.readAllBytes(root.resolve(short.name)))
+        assertContentEquals(
+            "four".toByteArray(),
+            Files.readAllBytes(root.resolve(shortCollision.name)),
+        )
+    }
+
+    @Test
+    fun `concurrent commits of the same name never overwrite each other`() = runBlocking {
+        val sinkCount = 8
+        repeat(50) { round ->
+            val barrier = CyclicBarrier(sinkCount)
+            val payloads = (0 until sinkCount).map { id ->
+                ByteArray(2_048) { index -> ((index * 31 + id * 7 + round) % 251).toByte() }
+            }
+            assertEquals(sinkCount, payloads.map { it.toList() }.toSet().size)
+
+            // Every sink is filled before any of them commits, so the commits
+            // really do race for the same name.
+            val sinks = payloads.mapIndexed { id, bytes ->
+                val sink = newSink("race.bin", bytes.size.toLong())
+                sink.write(bytes)
+                sink to id
+            }
+            val outcomes = sinks.map { (sink, _) ->
+                async(Dispatchers.IO) {
+                    barrier.await(30, TimeUnit.SECONDS)
+                    sink.commit()
+                }
+            }.awaitAll()
+            outcomes.forEach { outcome ->
+                assertTrue(outcome is FluxShareResult.Success, "round $round: $outcome")
+            }
+
+            val files = entries()
+            assertEquals(sinkCount, files.size, "round $round: $files")
+            assertTrue(
+                files.none { it.startsWith(".fluxshare-") || it.endsWith(".part") },
+                "round $round left staging files: $files",
+            )
+            val stored = files.map { Files.readAllBytes(root.resolve(it)) }
+            assertTrue(stored.all { it.size == 2_048 })
+            for (payload in payloads) {
+                assertEquals(
+                    1,
+                    stored.count { it.contentEquals(payload) },
+                    "round $round lost or overwrote a sink's content",
+                )
+            }
+
+            files.forEach { Files.delete(root.resolve(it)) }
         }
     }
 
