@@ -71,13 +71,41 @@ Focused JVM tests live in `protocol/src/test`, `transport/src/test`, `security/s
 
 ## Phase 4a: storage semantics (JVM)
 
-The `:storage` module now has a two-phase sink, a name sanitizer and a `java.nio` directory provider. Android SAF comes later (M4b); this phase is JVM only.
+The `:storage` module now has a two-phase sink, a name sanitizer and a `java.nio` directory provider. Android SAF is Phase 4b below; this phase is JVM only.
 
 - **A sink is not a file.** `FileSink` no longer has `close()`. Content is staged and only becomes visible when `commit()` succeeds; `abort()` throws the staged content away. A sink that was neither committed nor aborted must never leave a visible final file. Both calls are idempotent, release their resources, and `abort()` after `commit()` is a no-op. `commit()` returns the `TransferFile` as finally stored, because the name can change.
 - **Per-file commit.** `TransferReceiver` commits each file after its size and SHA-256 (and the manifest digest) are verified, before it sends `TRANSFER_COMPLETE`. Files committed earlier in a transfer stay when a later file fails; only the in-progress file is aborted, on every failure, timeout, disconnect, end of stream, cancellation and protocol violation. The abort runs under `NonCancellable` so cleanup still happens in an already cancelled coroutine, and an abort error never masks the original failure. A zero-byte file is committed as an empty file.
 - **`LocalDirectoryStorageProvider`.** Files are staged in a short random `.fluxshare-<16 hex>.part` file in the destination directory (`CREATE_NEW`, and independent of the final name, so a 255-byte name cannot overflow the temporary one), then forced to disk with `FileChannel.force(true)`. On commit the final name is first reserved atomically with `CREATE_NEW`: an occupied name (a file, a directory or a symlink) fails the reservation and the next candidate is tried, so two concurrent commits can never hold the same name. The `.part` file is then moved over that empty reservation with `REPLACE_EXISTING` (`ATOMIC_MOVE` where supported) — replacing only ever hits this commit's own placeholder. A crash between reservation and move can leave an empty placeholder, and a later commit then chooses `name (n).ext` rather than overwriting it. A taken name becomes `name (1).ext`, `name (2).ext`, ... up to a bound, with the base shortened so the result still fits 255 UTF-8 bytes; after the bound the commit fails with `StorageUnavailable`, and a failed move deletes both the placeholder and the staged file. Resolved paths must stay directly in the root, and a symlink at the target is never followed. The provider is root-bound for sending too: a handle outside the root, or a symlink, is refused. Blocking I/O runs on an injectable `Dispatchers.IO`, and `IOException`s are mapped to `StorageUnavailable`.
 - **File names.** `FileNameSanitizer` uses a replace-and-continue policy: NFC normalization, trim leading/trailing spaces and dots, replace path separators, NUL, control characters and `< > : " | ? *` with `_`, collapse `..`, prefix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) with `_`, and cut to 255 UTF-8 bytes while keeping the extension. Only a name with nothing usable left is rejected.
-- **Not covered:** Android SAF/content URIs (M4b), resume, and deleting an abandoned `.part` file without calling `abort()`.
+- **Not covered:** Android SAF/content URIs (Phase 4b below), resume, and deleting an abandoned `.part` file without calling `abort()`.
+
+## Phase 4b: Android storage (SAF)
+
+The `:storage-android` module adds `SafStorageProvider`, a `StorageProvider` bound to one Storage Access Framework tree, plus a dev-only **Storage Lab** screen in `:app` for testing it on a phone. It uses `ContentResolver`/`DocumentsContract` directly (no third-party document library) and needs no manifest permission: access comes from the tree grant the user picks, which `:app` persists with `takePersistableUriPermission` and re-validates on startup.
+
+**Strategies.** `createSink` sanitizes the name with the same `FileNameSanitizer` policy as the JVM provider and creates a staging document named `.fluxshare-<16 hex>.part`, falling back to `fluxshare-<16 hex>.part` when a provider rejects a hidden name.
+
+- `RENAME_ON_COMMIT` (preferred, used when the provider reports `FLAG_SUPPORTS_RENAME`): the content is written to the staging document and only renamed to the final `name (n).ext` at commit. The final name therefore only ever appears complete, a cancel deletes the staging document instead of leaving junk, and the name the provider actually stored is read back afterwards, because providers may adjust it.
+- `DIRECT_WRITE` (fallback for providers that cannot rename, e.g. some cloud and USB providers): the document is created at its final name and written in place, so **a partial file is visible** in the folder until commit finishes or abort deletes it. A crash or process death in this mode leaves a truncated file behind.
+
+Both modes run every binder call on an injectable `Dispatchers.IO`. A failed commit deletes the document and returns `StorageUnavailable`; `abort()` is idempotent, safe after commit, and runs under `NonCancellable`. All platform exceptions are mapped to `StorageUnavailable`, and a missing persisted read+write grant fails every operation.
+
+**Not covered (M4b):** the provider is UNVERIFIED on a real device (no emulator or Robolectric in CI; the JVM cannot run SAF), unknown-size sources are rejected rather than guessed, folder transfer is still not supported, and Android 8.0-9.0 (API 26-28) provider behaviour has not been tested. The Storage Lab does not survive rotation: rotating cancels the copy and aborts the sink.
+
+### Manual test checklist (Storage Lab)
+
+Open the app, tap **Open Storage Lab (dev tool)**, pick a destination folder, then a file.
+
+1. **Small file** - Copy a small text file: `MATCH` appears and the folder holds exactly one file with the expected name.
+2. **Large file (> 1 GB)** - Copy a video: progress advances, the app stays responsive, and the reported MB/s is plausible; the digest comparison must still match.
+3. **Same name twice** - Copy the same file twice: the second copy is stored as `name (1).ext`, and both files exist with the right content.
+4. **Cancel mid-copy** - Cancel a large copy, then tap **List folder**: no `.part` or `fluxshare-*.part` document and no partial file is left.
+5. **Arabic characters and spaces** - Copy a file named with Arabic letters and spaces: the stored name keeps them and the copy matches.
+6. **Internal storage vs SD card/USB** - Repeat 1 and 4 for each volume: internal storage, SD card and USB OTG if available (external providers may take the `DIRECT_WRITE` path).
+7. **Cloud folder** - Repeat 1 in a Google Drive or other cloud folder if available: expect a slower copy, and note whether it used `RENAME_ON_COMMIT` or `DIRECT_WRITE`.
+8. **Revoked permission or deleted folder** - Revoke the grant (or delete the folder) in system settings, then Copy: a clean `StorageUnavailable` error in the log, no crash.
+9. **Rotate during a copy** - Rotate the phone mid-copy: the copy is cancelled, the sink is aborted, and no staging document remains.
+10. **Kill the app mid-copy** - Force-stop the app during a large copy, then inspect the folder on a PC or with a file manager: record what is left (a `.part` document in `RENAME_ON_COMMIT`, a truncated final file in `DIRECT_WRITE`).
 
 ## License
 

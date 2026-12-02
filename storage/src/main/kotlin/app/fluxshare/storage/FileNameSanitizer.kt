@@ -85,6 +85,37 @@ object FileNameSanitizer {
         return FluxShareResult.Success(shortened)
     }
 
+    /**
+     * Returns the [index]-th collision alternative for an already sanitized
+     * [name]: `report.pdf`, `report (1).pdf`, `report (2).pdf`, ...
+     *
+     * The stem is shortened as needed so the result still fits
+     * [MAX_NAME_BYTES] UTF-8 bytes while the ` (n)` suffix and the extension
+     * are preserved. A name without an extension (including a dotfile such as
+     * `.profile`) gets the suffix appended at the end.
+     *
+     * @param index a positive alternative number, where 1 is the first
+     *   alternative. Providers pass 0 separately when they mean [name] itself.
+     */
+    fun withCollisionIndex(name: String, index: Int): String {
+        require(index > 0) { "index must be positive, was $index" }
+
+        val suffix = " ($index)"
+        val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
+        val dot = name.lastIndexOf('.')
+        val hasExtension = dot > 0
+        val stem = if (hasExtension) name.substring(0, dot) else name
+        val extension = if (hasExtension) name.substring(dot) else ""
+        val extensionBytes = extension.toByteArray(Charsets.UTF_8).size
+
+        val budget = MAX_NAME_BYTES - suffixBytes - extensionBytes
+        if (budget <= 0) {
+            // A pathological extension: keep the suffix and drop the extension.
+            return prefixByBytes(name, MAX_NAME_BYTES - suffixBytes) + suffix
+        }
+        return prefixByBytes(stem, budget) + suffix + extension
+    }
+
     private fun failure(name: String): FluxShareResult<String> {
         // The detail is fixed: nothing about the peer's name is echoed to a UI.
         return FluxShareResult.Failure(
@@ -109,7 +140,7 @@ object FileNameSanitizer {
     }
 
     /** The longest prefix of [value] that fits in [maxBytes] UTF-8 bytes. */
-    private fun prefixByBytes(value: String, maxBytes: Int): String {
+    internal fun prefixByBytes(value: String, maxBytes: Int): String {
         var bytes = 0
         var index = 0
         val builder = StringBuilder()

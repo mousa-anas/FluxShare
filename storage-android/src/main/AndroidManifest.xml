@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Storage Access Framework needs no permission: access comes from the tree
+     grant the user picks, and it is persisted per URI. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

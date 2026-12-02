@@ -3,6 +3,7 @@ package app.fluxshare.storage
 import app.fluxshare.core.FluxShareResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
@@ -111,6 +112,43 @@ class FileNameSanitizerTest {
         assertTrue(cut.toByteArray(Charsets.UTF_8).size <= 255)
         assertTrue(cut.endsWith(".txt"))
         assertTrue(cut.toByteArray(Charsets.UTF_8).decodeToString().all { it == 'é' || it == '.' || it == 't' || it == 'x' })
+    }
+
+    @Test
+    fun `collision names append an index before the extension`() {
+        assertEquals("report (1).pdf", FileNameSanitizer.withCollisionIndex("report.pdf", 1))
+        assertEquals("report (12).pdf", FileNameSanitizer.withCollisionIndex("report.pdf", 12))
+        assertEquals("archive.tar (1).gz", FileNameSanitizer.withCollisionIndex("archive.tar.gz", 1))
+        assertEquals("report (2)", FileNameSanitizer.withCollisionIndex("report", 2))
+        // A dotfile has no extension to keep after the suffix.
+        assertEquals(".profile (1)", FileNameSanitizer.withCollisionIndex(".profile", 1))
+        assertEquals("my holiday photo (1).jpg", FileNameSanitizer.withCollisionIndex("my holiday photo.jpg", 1))
+    }
+
+    @Test
+    fun `collision names never exceed the byte limit`() {
+        val longest = "a".repeat(251) + ".txt"
+        assertEquals(255, longest.toByteArray(Charsets.UTF_8).size)
+        val collided = FileNameSanitizer.withCollisionIndex(longest, 1)
+        assertEquals(255, collided.toByteArray(Charsets.UTF_8).size)
+        assertEquals("a".repeat(247) + " (1).txt", collided)
+
+        val withoutExtension = "b".repeat(255)
+        val collidedNoExtension = FileNameSanitizer.withCollisionIndex(withoutExtension, 1)
+        assertEquals(255, collidedNoExtension.toByteArray(Charsets.UTF_8).size)
+        assertTrue(collidedNoExtension.endsWith(" (1)"))
+
+        // A multi-byte stem is cut on a code-point boundary, never mid-character.
+        val unicode = "é".repeat(120) + ".txt"
+        val collidedUnicode = FileNameSanitizer.withCollisionIndex(unicode, 3)
+        assertTrue(collidedUnicode.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(collidedUnicode.endsWith(" (3).txt"))
+        assertTrue(collidedUnicode.dropLast(" (3).txt".length).all { it == 'é' })
+    }
+
+    @Test
+    fun `collision index must be positive`() {
+        assertFailsWith<IllegalArgumentException> { FileNameSanitizer.withCollisionIndex("a.txt", 0) }
     }
 
     @Test

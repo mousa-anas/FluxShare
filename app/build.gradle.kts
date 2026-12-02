@@ -31,6 +31,8 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":discovery"))
     implementation(project(":transfer"))
+    // SAF storage for the dev-only Storage Lab screen (M4b).
+    implementation(project(":storage-android"))
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

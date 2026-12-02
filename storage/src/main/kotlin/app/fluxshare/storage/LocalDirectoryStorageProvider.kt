@@ -338,7 +338,8 @@ private class LocalDirectorySink(
     private fun publish(): FluxShareResult<TransferFile> {
         var attempt = 0
         while (attempt < maxCollisionAttempts) {
-            val candidate = if (attempt == 0) finalName else collisionName(finalName, attempt)
+            val candidate =
+                if (attempt == 0) finalName else FileNameSanitizer.withCollisionIndex(finalName, attempt)
             val target = directory.resolve(candidate).normalize()
             if (target.parent != directory) {
                 return failed()
@@ -388,44 +389,5 @@ private class LocalDirectorySink(
     private fun discardTemporaryQuietly() {
         runCatching { channel?.close() }
         runCatching { Files.deleteIfExists(temporaryPath) }
-    }
-
-    /**
-     * "name.ext" + 1 -> "name (1).ext", shortening the base so the whole name
-     * still fits [FileNameSanitizer.MAX_NAME_BYTES]. " (1)" is kept even when
-     * that means cutting more of the base.
-     */
-    private fun collisionName(name: String, index: Int): String {
-        val suffix = " ($index)"
-        val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
-        val dot = name.lastIndexOf('.')
-        val hasExtension = dot > 0
-        val stem = if (hasExtension) name.substring(0, dot) else name
-        val extension = if (hasExtension) name.substring(dot) else ""
-        val extensionBytes = extension.toByteArray(Charsets.UTF_8).size
-
-        val budget = FileNameSanitizer.MAX_NAME_BYTES - suffixBytes - extensionBytes
-        if (budget <= 0) {
-            // A pathological extension: keep the suffix and drop the extension.
-            return prefixByBytes(name, FileNameSanitizer.MAX_NAME_BYTES - suffixBytes) + suffix
-        }
-        return prefixByBytes(stem, budget) + suffix + extension
-    }
-
-    /** The longest prefix of [value] that fits in [maxBytes] UTF-8 bytes. */
-    private fun prefixByBytes(value: String, maxBytes: Int): String {
-        var bytes = 0
-        var index = 0
-        val builder = StringBuilder()
-        while (index < value.length) {
-            val codePoint = value.codePointAt(index)
-            val piece = String(Character.toChars(codePoint))
-            val size = piece.toByteArray(Charsets.UTF_8).size
-            if (bytes + size > maxBytes) break
-            builder.append(piece)
-            bytes += size
-            index += Character.charCount(codePoint)
-        }
-        return builder.toString().trimEnd { it == ' ' || it == '.' }
     }
 }
