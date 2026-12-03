@@ -318,6 +318,16 @@ class SafFileSink internal constructor(
     private var storedFile: TransferFile? = null
     private var bytesWritten: Long = 0L
 
+    /**
+     * Uri the staging document was renamed to, once [DocumentsContract.renameDocument]
+     * succeeded. After that [documentUri] is stale, so cleanup must delete this
+     * one instead: a failed read-back already leaves a complete file behind.
+     */
+    private var renamedUri: Uri? = null
+
+    /** Set by the first [discardQuietly] so cleanup runs at most once. */
+    private var discarded: Boolean = false
+
     private enum class State { Open, Committing, Committed, Aborted }
 
     override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
@@ -351,7 +361,7 @@ class SafFileSink internal constructor(
                 try {
                     // (a) Durability is best effort; virtual providers reject fsync.
                     try {
-                        descriptor?.fd?.sync()
+                        descriptor?.fileDescriptor?.sync()
                     } catch (e: Exception) {
                         // SyncFailedException, UnsupportedOperationException, ...
                     }
@@ -414,9 +424,21 @@ class SafFileSink internal constructor(
                 null
             }
             if (renamed != null) {
+                // Remember it before reading back: if the read fails, the cleanup
+                // in failed() must delete the renamed document, not the stale one.
+                synchronized(lock) { renamedUri = renamed }
                 val stored = SafDocuments.document(contentResolver, renamed)
                 return if (stored == null) failed() else succeeded(stored)
             }
+            // renameDocument() returns null for ANY failure, not only a name
+            // collision, so retrying blindly would fire up to
+            // maxCollisionAttempts useless binder calls. Re-list the folder and
+            // only try the next candidate when this name now exists there (a
+            // collision created after our listing); otherwise fail immediately.
+            val children = SafDocuments.children(contentResolver, treeUri, directoryUri)
+                ?: return failed()
+            if (children.none { it.name == candidate }) return failed()
+            taken += candidate
         }
         return failed()
     }
@@ -448,15 +470,21 @@ class SafFileSink internal constructor(
         open.close()
     }
 
+    /** Closes the descriptor and deletes the document this sink owns, once. */
     private fun discardQuietly() {
-        val open = synchronized(lock) {
-            val current = descriptor
+        val pending = synchronized(lock) {
+            val open = descriptor
             descriptor = null
             channel = null
-            current
-        }
-        runCatching { open?.close() }
-        runCatching { DocumentsContract.deleteDocument(contentResolver, documentUri) }
+            if (discarded) {
+                null
+            } else {
+                discarded = true
+                open to (renamedUri ?: documentUri)
+            }
+        } ?: return
+        runCatching { pending.first?.close() }
+        runCatching { DocumentsContract.deleteDocument(contentResolver, pending.second) }
     }
 }
 
