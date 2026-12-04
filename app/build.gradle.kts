@@ -23,6 +23,20 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // The BouncyCastle jars (bcpkix, bcutil, bcprov) each ship the same license
+    // and notice files, so the APK merge would otherwise fail on duplicates.
+    // TODO(M10): ship third party licenses (BouncyCastle) through an in-app
+    // licenses screen or the README, since these bundled copies are stripped.
+    packaging {
+        resources {
+            excludes += setOf(
+                "/META-INF/LICENSE.md",
+                "/META-INF/NOTICE.md",
+                "/META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            )
+        }
+    }
 }
 
 dependencies {
