@@ -64,13 +64,13 @@ import app.fluxshare.transfer.TransferProgress
 import app.fluxshare.transfer.TransferReceiver
 import app.fluxshare.transfer.TransferRequest
 import app.fluxshare.transfer.TransferState
-import app.fluxshare.transport.TcpTransport
+import app.fluxshare.transport.tcp.TcpTransport
 import app.fluxshare.transport.TransportEndpoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.security.SSLContext
+import javax.net.ssl.SSLContext
 import java.util.Locale
 
 /** Fixed receiving port, so the sender can type it without discovery. */
