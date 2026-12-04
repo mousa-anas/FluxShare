@@ -109,6 +109,41 @@ Open the app, tap **Open Storage Lab (dev tool)**, pick a destination folder, th
 9. **Rotate during a copy** - Rotate the phone mid-copy: the copy is cancelled, the sink is aborted, and no staging document remains.
 10. **Kill the app mid-copy** - Force-stop the app during a large copy, then inspect the folder on a PC or with a file manager: record what is left (a `.part` document in `RENAME_ON_COMMIT`, a truncated final file in `DIRECT_WRITE`).
 
+## Phase 5a: Transfer Lab (two phones)
+
+A dev-only screen in `:app` that sends a real file from one phone to another over the local network, using the production stack: the `TcpTransport` listener, `DefaultSessionSecurity` (TLS 1.3/1.2 with pinned self-signed identities and the commit-reveal pairing code), `TransferReceiver`/`DefaultTransferEngine` and SAF storage. Open it from **Open Transfer Lab (dev tool)** on the home screen.
+
+**What it proves:** two independently installed APKs, each with its own identity, can pair by comparing a ten-digit code, exchange a file over TLS, verify its SHA-256 and land it in the receiver's chosen folder, with throughput shown on both screens and no leftover staging document when the transfer is cancelled.
+
+**What it does not prove:**
+
+- No discovery: the sender types the IP address, the port and the receiver's Device ID by hand.
+- No Android Keystore identity. The lab identity is a PKCS#12 file in `context.filesDir` whose random password sits in `SharedPreferences` — **DEV ONLY**; the real Keystore-backed identity is milestone M5.
+- Trust is in memory (`InMemoryPeerTrustStore`): pairing is forgotten when the app process dies and must be repeated after a restart.
+- Foreground only: there is no foreground service in this phase, so leaving the app can kill the transfer.
+- Nothing here is verified on Android below API 26-28 or above the phones actually used below. The Android side of this phase is UNVERIFIED until CI builds it and it runs on two phones.
+- The screen does not survive rotation: rotating cancels the transfer (the receiver still aborts its sink).
+- The negotiated TLS protocol/cipher is not printed: reading it needs a `:security` change, which this phase does not make. The log prints the `SSLContext` supported protocols and enabled cipher suites instead.
+
+### Local network permission (Android 17 / targetSdk 37)
+
+The manifest declares `INTERNET` and `ACCESS_LOCAL_NETWORK`. Android 17 blocks local-network TCP, inbound and outbound, for apps targeting SDK 37 until `ACCESS_LOCAL_NETWORK` is granted, so the screen shows `Local network permission: granted / denied / not required (SDK < 37)` and asks for it before **Start receiving** or **Send**. On SDK < 37 it requests nothing. A denied permission means the transfer does not start and the log says why.
+
+### Manual checklist (Transfer Lab, two phones)
+
+1. Put both phones on the same Wi-Fi and install the same APK on both.
+2. Phone B: **Open Transfer Lab (dev tool)**, choose a destination folder, press **Start receiving**, and note the `IP:48484` line and the receiver Device ID.
+3. Phone A: type that IP and port (48484 by default) and the receiver Device ID, choose a small file, press **Send**.
+4. Both phones show a code: compare them, press **Codes match** on both, then **Accept** on the receiver.
+5. The transfer completes, the file appears in B's folder, and both screens report MB/s.
+6. Send again: expect **no** pairing prompt (the trust store still holds the pin).
+7. Send a large file (> 1 GB) and note the MB/s on both phones.
+8. Cancel from the sender mid-transfer: the receiver fails cleanly and no staging document is left.
+9. Cancel from the receiver mid-transfer: the sender fails cleanly and no staging document is left.
+10. Press **Codes do NOT match** on one side: both sides must fail cleanly (`SecurityFailure` in both logs).
+11. Switch Wi-Fi off on one phone mid-transfer: clean error, and no leftover staging document in B's folder.
+12. On an Android 17 phone: deny the local-network permission once and confirm a clear message; grant it and continue.
+
 ## Getting a test APK from CI
 
 1. Open the **Actions** tab, then the latest **Android debug build** run.

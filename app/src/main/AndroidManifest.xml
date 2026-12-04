@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Transfer Lab: TCP sessions with the other phone on the local network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+        Android 17 (targetSdk 37) blocks local-network TCP, inbound and outbound,
+        until this runtime permission is granted. It is requested from the
+        Transfer Lab screen and is not needed on older releases.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <application
         android:allowBackup="true"
         android:label="@string/app_name"

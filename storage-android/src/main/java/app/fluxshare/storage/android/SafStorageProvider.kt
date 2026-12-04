@@ -492,7 +492,7 @@ class SafFileSink internal constructor(
 }
 
 /** Reads one SAF document on [ioDispatcher]. */
-private class SafSource(
+internal class SafSource(
     override val file: TransferFile,
     private val descriptor: ParcelFileDescriptor,
     private val ioDispatcher: CoroutineDispatcher,

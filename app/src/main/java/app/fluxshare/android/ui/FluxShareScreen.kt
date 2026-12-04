@@ -3,8 +3,8 @@ package app.fluxshare.android.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -19,6 +19,7 @@ import app.fluxshare.android.R
 @Composable
 fun FluxShareScreen(
     onOpenStorageLab: () -> Unit,
+    onOpenTransferLab: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -33,9 +34,22 @@ fun FluxShareScreen(
             style = MaterialTheme.typography.headlineMedium,
         )
         Spacer(Modifier.height(24.dp))
-        // DEV TOOL entry point. Remove with the Storage Lab screen in M7.
+        // DEV TOOL entry points. Remove with the lab screens in M7.
         OutlinedButton(onClick = onOpenStorageLab) {
             Text("Open Storage Lab (dev tool)")
         }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "DEV TOOL",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        OutlinedButton(onClick = onOpenTransferLab) {
+            Text("Open Transfer Lab (dev tool)")
+        }
+        Text(
+            text = "Send a real file to a second phone over the local network.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }

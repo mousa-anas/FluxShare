@@ -1,0 +1,841 @@
+package app.fluxshare.android.ui
+
+import android.app.Activity
+import android.content.ContentResolver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import app.fluxshare.android.storage.DestinationPreferences
+import app.fluxshare.android.transfer.LocalAddress
+import app.fluxshare.android.transfer.PairingPrompt
+import app.fluxshare.android.transfer.TransferLabServices
+import app.fluxshare.android.transfer.localIpv4Addresses
+import app.fluxshare.android.transfer.shortFingerprint
+import app.fluxshare.core.DeviceId
+import app.fluxshare.core.DevicePlatform
+import app.fluxshare.core.FluxShareError
+import app.fluxshare.core.FluxShareResult
+import app.fluxshare.core.PeerDevice
+import app.fluxshare.core.TransferId
+import app.fluxshare.storage.TransferFile
+import app.fluxshare.storage.android.SafSourceProvider
+import app.fluxshare.storage.android.SafStorageProvider
+import app.fluxshare.transfer.DefaultTransferEngine
+import app.fluxshare.transfer.IncomingTransfer
+import app.fluxshare.transfer.PeerEndpointResolver
+import app.fluxshare.transfer.TransferDecision
+import app.fluxshare.transfer.TransferDirection
+import app.fluxshare.transfer.TransferEngine
+import app.fluxshare.transfer.TransferProgress
+import app.fluxshare.transfer.TransferReceiver
+import app.fluxshare.transfer.TransferRequest
+import app.fluxshare.transfer.TransferState
+import app.fluxshare.transport.TcpTransport
+import app.fluxshare.transport.TransportEndpoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.security.SSLContext
+import java.util.Locale
+
+/** Fixed receiving port, so the sender can type it without discovery. */
+private const val RECEIVE_PORT = 48484
+
+private const val MAX_LOG_LINES = 300
+
+/** Android 17 gates local-network TCP on this runtime permission. */
+private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+
+/** First Android release that requires [LOCAL_NETWORK_PERMISSION]. */
+private const val LOCAL_NETWORK_PERMISSION_SDK = 37
+
+/**
+ * DEV TOOL. Sends a real file between two phones with the production transfer
+ * stack: TLS with pinned identities, the pairing code, the frame protocol, the
+ * transfer engine and SAF document-provider storage. No discovery, no foreground
+ * service, no Android Keystore identity yet.
+ *
+ * Long work runs in this screen's coroutine scope, so the screen does not
+ * survive rotation: rotating the phone cancels the transfer (the receiver still
+ * aborts its sink, so no staging document is left behind).
+ */
+@Composable
+fun TransferLabScreen(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val resolver = context.contentResolver
+    val scope = rememberCoroutineScope()
+    val preferences = remember { DestinationPreferences(context) }
+    val approval = remember { ApprovalGate() }
+    val log = remember { mutableStateListOf<String>() }
+
+    var services by remember { mutableStateOf<TransferLabServices?>(null) }
+    var treeUri by remember { mutableStateOf(preferences.loadValidated()) }
+    var folderLabel by remember {
+        mutableStateOf(treeUri?.let { preferences.describe(it) } ?: "none")
+    }
+
+    var permissionState by remember { mutableStateOf(localNetworkPermissionText(context)) }
+
+    var receiving by remember { mutableStateOf(false) }
+    var receiveJob by remember { mutableStateOf<Job?>(null) }
+    var receiveProgressText by remember { mutableStateOf("") }
+    var receiveResult by remember { mutableStateOf("") }
+
+    var peerIp by remember { mutableStateOf("") }
+    var peerPort by remember { mutableStateOf(RECEIVE_PORT.toString()) }
+    var peerDeviceId by remember { mutableStateOf("") }
+    var picked by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+    var sending by remember { mutableStateOf(false) }
+    var sendJob by remember { mutableStateOf<Job?>(null) }
+    var sendEngine by remember { mutableStateOf<TransferEngine?>(null) }
+    var sendTransferId by remember { mutableStateOf<TransferId?>(null) }
+    var sendProgressText by remember { mutableStateOf("") }
+    var sendResult by remember { mutableStateOf("") }
+
+    fun append(line: String) {
+        log.add(line)
+        while (log.size > MAX_LOG_LINES) log.removeAt(0)
+    }
+
+    val transferActive = receiving || sending
+
+    // A transfer that is running must not be interrupted by the screen turning off.
+    DisposableEffect(activity, transferActive) {
+        if (transferActive) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        environmentLines().forEach { append(it) }
+        append(
+            "Transfer Lab (dev tool). Leaving this app can kill the transfer: " +
+                "there is no foreground service yet.",
+        )
+        when (val loaded = TransferLabServices.get(context)) {
+            is FluxShareResult.Success -> {
+                services = loaded.value
+                append("This phone: ${loaded.value.localDevice.displayName}")
+                append("Device ID: ${loaded.value.identity.deviceId.value}")
+                append(
+                    "Certificate fingerprint: " +
+                        shortFingerprint(loaded.value.identity.fingerprint.hex),
+                )
+                append("Trust store is in memory: pairing repeats after an app restart.")
+            }
+
+            is FluxShareResult.Failure -> append(
+                "Could not load the lab identity: ${tDescribe(loaded.error)}",
+            )
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        permissionState = localNetworkPermissionText(context)
+        append(
+            "Local network permission ${if (granted) "granted" else "denied"} " +
+                "($permissionState).",
+        )
+    }
+
+    fun ensureLocalNetworkPermission(action: String): Boolean {
+        if (Build.VERSION.SDK_INT < LOCAL_NETWORK_PERMISSION_SDK) {
+            permissionState = localNetworkPermissionText(context)
+            return true
+        }
+        permissionState = localNetworkPermissionText(context)
+        if (hasLocalNetworkPermission(context)) return true
+        append(
+            "Local network permission is required before $action. Requesting it now: " +
+                "answer the system prompt, then press the button again.",
+        )
+        permissionLauncher.launch(LOCAL_NETWORK_PERMISSION)
+        return false
+    }
+
+    val chooseFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { pickedFolder ->
+        if (pickedFolder == null) {
+            append("Folder choice cancelled.")
+        } else {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                resolver.takePersistableUriPermission(pickedFolder, flags)
+                preferences.save(pickedFolder)
+                treeUri = pickedFolder
+                folderLabel = preferences.describe(pickedFolder) ?: pickedFolder.toString()
+                append("Destination folder: $folderLabel")
+            } catch (e: Exception) {
+                append("Could not keep access to the folder: ${tDescribe(e)}")
+            }
+        }
+    }
+
+    val chooseFiles = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) {
+            append("File choice cancelled.")
+            return@rememberLauncherForActivityResult
+        }
+        val accepted = mutableListOf<PickedFile>()
+        for (uri in uris) {
+            val info = readPickedFile(resolver, uri)
+            if (info == null) {
+                append("Refused $uri: the system does not report a name and a size.")
+                continue
+            }
+            accepted += info
+            append("Picked \"${info.name}\" (${tFormatBytes(info.size)}).")
+        }
+        picked = accepted
+    }
+
+    fun startReceiving() {
+        if (receiving) return
+        val loaded = services
+        if (loaded == null) {
+            append("The lab identity is still loading.")
+            return
+        }
+        if (!ensureLocalNetworkPermission("start receiving")) return
+        val folder = treeUri
+        if (folder == null || !preferences.hasPersistedAccess(folder)) {
+            append(
+                "Choose a destination folder first: receiving needs the persisted " +
+                    "read and write grant.",
+            )
+            treeUri = preferences.loadValidated()
+            return
+        }
+
+        receiving = true
+        receiveResult = ""
+        receiveProgressText = "Listening"
+        append("Starting the receiver in \"$folderLabel\".")
+        receiveJob = scope.launch {
+            val transport = TcpTransport()
+            val listener = when (val bound = transport.listen(RECEIVE_PORT)) {
+                is FluxShareResult.Success -> bound.value
+                is FluxShareResult.Failure -> {
+                    append("Could not listen on port $RECEIVE_PORT: ${tDescribe(bound.error)}")
+                    receiving = false
+                    return@launch
+                }
+            }
+            try {
+                append("Listening on TCP port $RECEIVE_PORT.")
+                val addresses = localIpv4Addresses()
+                if (addresses.isEmpty()) {
+                    append("No non-loopback IPv4 address: connect this phone to Wi-Fi.")
+                }
+                addresses.forEach { address ->
+                    append("  ${address.interfaceName}: ${address.endpoint}")
+                }
+                val receiver = TransferReceiver(
+                    storage = SafStorageProvider(resolver, folder),
+                    security = loaded.security,
+                    onConnectionDropped = { error ->
+                        append("Dropped a connection: ${tDescribe(error)}")
+                    },
+                )
+                var startedAtMillis = 0L
+                var lastState: TransferState? = null
+                receiver.receive(listener) { offer -> approval.ask(offer) }
+                    .collect { progress ->
+                        if (startedAtMillis == 0L) startedAtMillis = System.currentTimeMillis()
+                        if (progress.state != lastState) {
+                            append("Receive state: ${progress.state}")
+                            lastState = progress.state
+                        }
+                        receiveProgressText = tProgress(progress, startedAtMillis)
+                        if (progress.state.isFinal()) {
+                            val elapsed = System.currentTimeMillis() - startedAtMillis
+                            receiveResult = tResult(
+                                progress.state,
+                                progress.bytesTransferred,
+                                elapsed,
+                            )
+                            append(receiveResult)
+                        }
+                    }
+            } catch (e: CancellationException) {
+                append("Receiving stopped by the user.")
+                receiveResult = "Stopped"
+                throw e
+            } catch (e: Exception) {
+                append("Receive failed: ${tDescribe(e)}")
+                if (receiveResult.isEmpty()) receiveResult = "FAILED: ${tErrorText(e)}"
+            } finally {
+                runCatching { listener.close() }
+                receiving = false
+                receiveProgressText = ""
+            }
+        }
+    }
+
+    fun stopReceiving() {
+        if (!receiving) return
+        append("Stop requested.")
+        receiveJob?.cancel()
+    }
+
+    fun startSending() {
+        if (sending) return
+        val loaded = services
+        if (loaded == null) {
+            append("The lab identity is still loading.")
+            return
+        }
+        if (!ensureLocalNetworkPermission("send")) return
+        val host = peerIp.trim()
+        if (host.isEmpty()) {
+            append("Type the other phone's IP address first.")
+            return
+        }
+        val port = peerPort.trim().toIntOrNull()
+        if (port == null || port !in 1..65535) {
+            append("The port must be a number between 1 and 65535.")
+            return
+        }
+        val idText = peerDeviceId.trim()
+        if (idText.isEmpty()) {
+            append("Type the receiver's Device ID, shown on its Transfer Lab screen.")
+            return
+        }
+        val files = picked
+        if (files.isEmpty()) {
+            append("Choose at least one file to send.")
+            return
+        }
+
+        val transferFiles = files.map { file ->
+            TransferFile(
+                handle = file.uri.toString(),
+                name = file.name,
+                sizeBytes = file.size,
+            )
+        }
+        // The engine expects the peer's certificate DeviceId, so it can reject a
+        // device that answers on that address with a different identity.
+        val peer = PeerDevice(
+            id = DeviceId(idText),
+            displayName = "Receiver",
+            platform = DevicePlatform.UNKNOWN,
+        )
+        val engine = DefaultTransferEngine(
+            transport = TcpTransport(),
+            storage = SafSourceProvider(resolver),
+            localDevice = loaded.localDevice,
+            localIdentity = loaded.identity,
+            security = loaded.security,
+            endpoints = PeerEndpointResolver {
+                FluxShareResult.Success(TransportEndpoint(host, port))
+            },
+        )
+
+        sending = true
+        sendResult = ""
+        sendProgressText = "Connecting"
+        sendEngine = engine
+        sendTransferId = null
+        append("Sending ${files.size} file(s) to $host:$port as device $idText.")
+        sendJob = scope.launch {
+            var startedAtMillis = 0L
+            var lastState: TransferState? = null
+            try {
+                val request = TransferRequest(
+                    peer = peer,
+                    direction = TransferDirection.SEND,
+                    files = transferFiles,
+                )
+                engine.execute(request).collect { progress ->
+                    sendTransferId = progress.transferId
+                    if (startedAtMillis == 0L) startedAtMillis = System.currentTimeMillis()
+                    if (progress.state != lastState) {
+                        append("Send state: ${progress.state}")
+                        lastState = progress.state
+                    }
+                    sendProgressText = tProgress(progress, startedAtMillis)
+                    if (progress.state.isFinal()) {
+                        val elapsed = System.currentTimeMillis() - startedAtMillis
+                        sendResult = tResult(progress.state, progress.bytesTransferred, elapsed)
+                        append(sendResult)
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (sendResult.isEmpty()) {
+                    append("Sending cancelled by the user.")
+                    sendResult = "Cancelled"
+                }
+                throw e
+            } catch (e: Exception) {
+                append("Send failed: ${tDescribe(e)}")
+                if (sendResult.isEmpty()) sendResult = "FAILED: ${tErrorText(e)}"
+            } finally {
+                sending = false
+                sendEngine = null
+                sendTransferId = null
+            }
+        }
+    }
+
+    fun cancelSending() {
+        val transferId = sendTransferId
+        val engine = sendEngine
+        if (transferId != null && engine != null) {
+            append("Cancel requested.")
+            scope.launch { engine.cancel(transferId) }
+        } else {
+            append("Cancelling before the transfer started.")
+            sendJob?.cancel()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(text = "Transfer Lab", style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = onClose) { Text("Close") }
+        }
+        Text(
+            text = "DEV TOOL - device-to-device transfer test screen. Temporary; " +
+                "removed or hidden with the other labs in M7.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        Text(
+            text = "Rotating the phone or leaving this screen cancels the transfer: " +
+                "the work runs in this screen's coroutine scope, and there is no " +
+                "foreground service yet.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        // ------------------------------------------------------------- device
+        Text(text = "This phone", style = MaterialTheme.typography.titleSmall)
+        val ready = services
+        if (ready == null) {
+            Text("Loading the dev identity...")
+        } else {
+            Text("Name: ${ready.localDevice.displayName}")
+            Text("Device ID: ${ready.identity.deviceId.value}")
+            Text(
+                "Certificate fingerprint: " +
+                    shortFingerprint(ready.identity.fingerprint.hex),
+            )
+        }
+
+        // --------------------------------------------------------- permission
+        Text(
+            text = "Local network permission: $permissionState",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_PERMISSION_SDK) {
+            OutlinedButton(
+                onClick = {
+                    permissionLauncher.launch(LOCAL_NETWORK_PERMISSION)
+                },
+            ) {
+                Text("Request local network permission")
+            }
+        } else {
+            Text(
+                text = "Android before 17 allows local network TCP without a " +
+                    "runtime permission.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
+        // ------------------------------------------------------------ receive
+        Text(text = "Receive", style = MaterialTheme.typography.titleSmall)
+        Text("Destination: $folderLabel")
+        Button(
+            onClick = { chooseFolder.launch(null) },
+            enabled = !receiving,
+        ) {
+            Text("Choose destination folder")
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { startReceiving() }, enabled = !receiving) {
+                Text("Start receiving")
+            }
+            OutlinedButton(onClick = { stopReceiving() }, enabled = receiving) {
+                Text("Stop")
+            }
+        }
+        if (receiveProgressText.isNotEmpty()) {
+            Text(text = receiveProgressText, style = MaterialTheme.typography.bodyMedium)
+        }
+        if (receiveResult.isNotEmpty()) {
+            Text(text = "Receive: $receiveResult", style = MaterialTheme.typography.bodyMedium)
+        }
+        if (receiving && ready != null) {
+            val addresses = remember(receiving) { localIpv4Addresses() }
+            Text(text = "Peers connect to:", style = MaterialTheme.typography.bodySmall)
+            addresses.forEach { address ->
+                Text(
+                    text = "  ${address.interfaceName}: ${address.endpoint}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Text(
+                text = "Receiver Device ID: ${ready.identity.deviceId.value}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
+        // --------------------------------------------------------------- send
+        Text(text = "Send", style = MaterialTheme.typography.titleSmall)
+        OutlinedTextField(
+            value = peerIp,
+            onValueChange = { peerIp = it },
+            label = { Text("Receiver IP address") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !sending,
+        )
+        OutlinedTextField(
+            value = peerPort,
+            onValueChange = { peerPort = it },
+            label = { Text("Port") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !sending,
+        )
+        OutlinedTextField(
+            value = peerDeviceId,
+            onValueChange = { peerDeviceId = it },
+            label = { Text("Receiver Device ID (shown on its screen)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !sending,
+        )
+        Button(onClick = { chooseFiles.launch(arrayOf("*/*")) }, enabled = !sending) {
+            Text("Choose files")
+        }
+        if (picked.isEmpty()) {
+            Text("No files chosen.", style = MaterialTheme.typography.bodySmall)
+        }
+        picked.forEach { file ->
+            Text(
+                text = "${file.name} - ${tFormatBytes(file.size)}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { startSending() }, enabled = !sending) { Text("Send") }
+            OutlinedButton(onClick = { cancelSending() }, enabled = sending) {
+                Text("Cancel")
+            }
+        }
+        if (sendProgressText.isNotEmpty()) {
+            Text(text = sendProgressText, style = MaterialTheme.typography.bodyMedium)
+        }
+        if (sendResult.isNotEmpty()) {
+            Text(text = "Send: $sendResult", style = MaterialTheme.typography.bodyMedium)
+        }
+
+        // -------------------------------------------------------------- log
+        Text(text = "Log", style = MaterialTheme.typography.titleSmall)
+        if (log.isEmpty()) Text("(empty)", style = MaterialTheme.typography.bodySmall)
+        Text(
+            text = log.joinToString("\n"),
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    approval.offer?.let { offer ->
+        ApprovalDialog(
+            offer = offer,
+            onDecision = { decision -> approval.decide(decision) },
+        )
+    }
+
+    services?.pairing?.prompt?.let { prompt ->
+        PairingDialog(
+            prompt = prompt,
+            onAnswer = { matches -> services?.pairing?.answer(matches) },
+        )
+    }
+}
+
+/** One picked document, resolved from `OpenableColumns` before sending. */
+private class PickedFile(val uri: Uri, val name: String, val size: Long)
+
+/**
+ * Bridges [TransferReceiver]'s suspend approval callback to a dialog. One offer
+ * at a time; a second one is rejected instead of queueing.
+ */
+private class ApprovalGate {
+    var offer: IncomingTransfer? by mutableStateOf(null)
+        private set
+
+    private val lock = Any()
+    private var pending: CompletableDeferred<TransferDecision>? = null
+
+    suspend fun ask(incoming: IncomingTransfer): TransferDecision {
+        val answer = CompletableDeferred<TransferDecision>()
+        synchronized(lock) {
+            if (pending != null) {
+                return TransferDecision.Reject("Another offer is already being reviewed.")
+            }
+            pending = answer
+            offer = incoming
+        }
+        return try {
+            answer.await()
+        } finally {
+            synchronized(lock) {
+                pending = null
+                offer = null
+            }
+        }
+    }
+
+    fun decide(decision: TransferDecision) {
+        val answer = synchronized(lock) { pending } ?: return
+        answer.complete(decision)
+    }
+}
+
+@Composable
+private fun ApprovalDialog(offer: IncomingTransfer, onDecision: (TransferDecision) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onDecision(TransferDecision.Reject("Dismissed on the receiver.")) },
+        title = { Text("Incoming files") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("From: ${offer.peer.displayName} (a name the sender declares itself)")
+                Text("Device ID: ${offer.peer.id.value}")
+                Text("Files: ${offer.files.size}, ${tFormatBytes(offer.totalBytes)} in total")
+                offer.files.forEach { file ->
+                    Text(
+                        text = "${file.name} - ${tFormatBytes(file.sizeBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onDecision(TransferDecision.Accept) }) { Text("Accept") }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { onDecision(TransferDecision.Reject("Declined on the receiver.")) },
+            ) {
+                Text("Reject")
+            }
+        },
+    )
+}
+
+@Composable
+private fun PairingDialog(prompt: PairingPrompt, onAnswer: (Boolean) -> Unit) {
+    val reason = when (prompt.reason) {
+        app.fluxshare.security.PairingReason.NEW_DEVICE ->
+            "This phone has not paired with that device before."
+
+        app.fluxshare.security.PairingReason.KNOWN_DEVICE_REPAIR ->
+            "This phone knows that device, but it does not know this phone yet."
+    }
+    AlertDialog(
+        onDismissRequest = { onAnswer(false) },
+        title = { Text("Compare this code with the other phone") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = tGroupedCode(prompt.code.display),
+                    style = MaterialTheme.typography.headlineMedium,
+                )
+                Text("Device ID: ${prompt.deviceId.value}")
+                Text(reason)
+                Text("The code must be identical on both phones before you continue.")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onAnswer(true) }) { Text("Codes match") }
+        },
+        dismissButton = {
+            TextButton(onClick = { onAnswer(false) }) { Text("Codes do NOT match") }
+        },
+    )
+}
+
+// ------------------------------------------------------------------- helpers
+
+private val LocalAddress.endpoint: String get() = "$address:$RECEIVE_PORT"
+
+private fun TransferState.isFinal(): Boolean =
+    this == TransferState.COMPLETED ||
+        this == TransferState.FAILED ||
+        this == TransferState.CANCELLED
+
+private fun hasLocalNetworkPermission(context: Context): Boolean = try {
+    context.checkSelfPermission(LOCAL_NETWORK_PERMISSION) == PackageManager.PERMISSION_GRANTED
+} catch (e: Exception) {
+    false
+}
+
+private fun localNetworkPermissionText(context: Context): String = when {
+    Build.VERSION.SDK_INT < LOCAL_NETWORK_PERMISSION_SDK -> "not required (SDK < 37)"
+    hasLocalNetworkPermission(context) -> "granted"
+    else -> "denied"
+}
+
+/** Prints the environment once, at the top of the log. */
+private fun environmentLines(): List<String> {
+    val lines = mutableListOf<String>()
+    lines += "=== Environment ==="
+    lines += "Build.MODEL: ${Build.MODEL}"
+    lines += "Android SDK: ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})"
+    try {
+        val context = SSLContext.getInstance("TLS")
+        context.init(null, null, null)
+        val engine = context.createSSLEngine()
+        lines += "SSLContext \"TLS\" supported protocols: " +
+            engine.supportedProtocols.joinToString(", ")
+        lines += "SSLContext \"TLS\" enabled cipher suites: " +
+            engine.enabledCipherSuites.joinToString(", ")
+        lines += "Negotiated TLS protocol/cipher: not shown. Reading it needs a " +
+            "change in :security, which this task does not make."
+    } catch (e: Exception) {
+        lines += "Could not read the TLS defaults: ${tDescribe(e)}"
+    }
+    return lines
+}
+
+/** `123 456 7890` → `12345 67890`, as the checklist describes it. */
+private fun tGroupedCode(display: String): String {
+    val digits = display.replace(" ", "")
+    if (digits.length != 10) return display
+    return digits.substring(0, 5) + " " + digits.substring(5)
+}
+
+private fun tProgress(progress: TransferProgress, startedAtMillis: Long): String {
+    val elapsed = if (startedAtMillis > 0L) System.currentTimeMillis() - startedAtMillis else 0L
+    return "${progress.state}: ${tFormatBytes(progress.bytesTransferred)} / " +
+        "${tFormatBytes(progress.totalBytes)}" + tRate(progress.bytesTransferred, elapsed)
+}
+
+private fun tResult(state: TransferState, bytes: Long, elapsedMillis: Long): String {
+    val outcome = when (state) {
+        TransferState.COMPLETED -> "COMPLETED"
+        TransferState.FAILED -> "FAILED"
+        TransferState.CANCELLED -> "CANCELLED"
+        else -> state.name
+    }
+    return "$outcome - ${tFormatBytes(bytes)} in " +
+        String.format(Locale.US, "%.1f s", elapsedMillis / 1000.0) +
+        tRate(bytes, elapsedMillis)
+}
+
+private fun tRate(bytes: Long, elapsedMillis: Long): String {
+    if (elapsedMillis < 500L || bytes <= 0L) return ""
+    val megabytesPerSecond = bytes / 1_000_000.0 / (elapsedMillis / 1000.0)
+    return String.format(Locale.US, " (%.1f MB/s)", megabytesPerSecond)
+}
+
+/** Maps a failure onto a sentence a tester can act on. */
+private fun tErrorText(error: Throwable): String = when (error) {
+    is FluxShareError.NetworkUnavailable -> "No usable network."
+    is FluxShareError.PeerUnavailable ->
+        "The other phone is not reachable: check Wi-Fi, the IP address and the port."
+
+    is FluxShareError.TransferRejected -> "The other phone rejected the transfer."
+    is FluxShareError.SecurityFailure ->
+        "The secure channel failed: pairing was declined, the codes did not match " +
+            "or the exchange timed out."
+
+    is FluxShareError.PeerIdentityChanged ->
+        "That device now presents a different certificate. Pair again."
+    is FluxShareError.StorageUnavailable ->
+        "Storage failed: check the destination folder and its permission."
+    is FluxShareError.ProtocolViolation -> error.message ?: "Protocol violation."
+    is FluxShareError.Unexpected -> error.message ?: "Unexpected failure."
+    else -> "${error.javaClass.simpleName}: ${error.message}"
+}
+
+private fun tDescribe(error: Throwable): String =
+    "${error.javaClass.simpleName}: ${error.message}"
+
+/** Reads display name and size of a picked document; `null` when incomplete. */
+private fun readPickedFile(resolver: ContentResolver, uri: Uri): PickedFile? {
+    val projection = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+    return try {
+        resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            val name = cursor.getString(0) ?: return null
+            if (cursor.isNull(1)) return null
+            val size = cursor.getLong(1)
+            if (size < 0L) return null
+            PickedFile(uri, name, size)
+        }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+private fun tFormatBytes(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KiB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L ->
+        String.format(Locale.US, "%.1f MiB", bytes / (1024.0 * 1024.0))
+
+    else -> String.format(Locale.US, "%.2f GiB", bytes / (1024.0 * 1024.0 * 1024.0))
+}

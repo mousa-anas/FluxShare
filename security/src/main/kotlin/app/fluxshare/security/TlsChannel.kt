@@ -45,8 +45,11 @@ internal class TlsChannel(
     private var netIn: ByteBuffer = ByteBuffer.allocate(engine.session.packetBufferSize)
 
     /** Plaintext waiting to be delivered; always in drain mode. */
+    // Buffer cursor moves go through java.nio.Buffer on purpose: the covariant
+    // ByteBuffer return types do not exist on Android before API 33, and a call
+    // compiled against JDK 21 would fail there with NoSuchMethodError.
     private var appIn: ByteBuffer = ByteBuffer.allocate(engine.session.applicationBufferSize)
-        .apply { limit(0) }
+        .apply { (this as java.nio.Buffer).limit(0) }
 
     /** Reused by the single writer only. */
     private var netOut: ByteBuffer = ByteBuffer.allocate(engine.session.packetBufferSize)
@@ -147,7 +150,7 @@ internal class TlsChannel(
                 val records = length / MAX_TLS_PLAINTEXT_BYTES + 1
                 val required = length + records * MAX_TLS_RECORD_OVERHEAD_BYTES + netOut.capacity()
                 if (netOut.capacity() < required) netOut = ByteBuffer.allocate(required)
-                netOut.clear()
+                (netOut as java.nio.Buffer).clear()
 
                 var stalledRounds = 0
                 while (source.hasRemaining()) {
@@ -188,7 +191,7 @@ internal class TlsChannel(
                     }
                 }
 
-                netOut.flip()
+                (netOut as java.nio.Buffer).flip()
             }
 
             // Held under writeLock, so netOut cannot be reused while it is being
@@ -266,7 +269,7 @@ internal class TlsChannel(
     private suspend fun sendCloseNotify() {
         val record = engineLock.withLock {
             engine.closeOutbound()
-            netOut.clear()
+            (netOut as java.nio.Buffer).clear()
             try {
                 engine.wrap(EMPTY_BUFFER, netOut)
             } catch (e: SSLException) {
@@ -275,7 +278,7 @@ internal class TlsChannel(
             // A closing engine reports Status.CLOSED while still producing the
             // close_notify record, so only an empty buffer means nothing to send.
             if (netOut.position() == 0) return
-            netOut.flip()
+            (netOut as java.nio.Buffer).flip()
             ByteArray(netOut.remaining()).also { netOut.get(it) }
         }
         withContext(ioDispatcher) { session.write(record) }
@@ -305,7 +308,7 @@ internal class TlsChannel(
                 Status.BUFFER_OVERFLOW -> {
                     if (appIn.hasRemaining()) return TlsReadState.DATA
                     appIn = ByteBuffer.allocate(maxOf(appIn.capacity() * 2, MIN_APP_BUFFER_BYTES))
-                        .apply { limit(0) }
+                        .apply { (this as java.nio.Buffer).limit(0) }
                 }
 
                 Status.BUFFER_UNDERFLOW -> return TlsReadState.NEED_INPUT
@@ -321,17 +324,17 @@ internal class TlsChannel(
 
     private fun unwrapOnce(): SSLEngineResult {
         appIn.compact()
-        netIn.flip()
+        (netIn as java.nio.Buffer).flip()
         val result = engine.unwrap(netIn, appIn)
         netIn.compact()
-        appIn.flip()
+        (appIn as java.nio.Buffer).flip()
         return result
     }
 
     private suspend fun wrapHandshakeFlight() {
         var rounds = 0
         while (engine.handshakeStatus == HandshakeStatus.NEED_WRAP) {
-            netOut.clear()
+            (netOut as java.nio.Buffer).clear()
             val result = try {
                 engine.wrap(EMPTY_BUFFER, netOut)
             } catch (e: SSLException) {
@@ -348,7 +351,7 @@ internal class TlsChannel(
                 else -> Unit
             }
 
-            netOut.flip()
+            (netOut as java.nio.Buffer).flip()
             if (netOut.hasRemaining()) {
                 withContext(ioDispatcher) {
                     session.write(
@@ -409,9 +412,9 @@ internal class TlsChannel(
         val needed = buffer.position() + maxOf(required, buffer.capacity())
         val bigger = ByteBuffer.allocate(maxOf(buffer.capacity() * 2, needed))
         val position = buffer.position()
-        buffer.flip()
+        (buffer as java.nio.Buffer).flip()
         bigger.put(buffer)
-        bigger.position(position)
+        (bigger as java.nio.Buffer).position(position)
         return bigger
     }
 
@@ -419,7 +422,7 @@ internal class TlsChannel(
     private fun growAppIn() {
         val bigger = ByteBuffer.allocate(appIn.capacity() * 2)
         bigger.put(appIn) // appIn is in drain mode: copies the unread bytes
-        bigger.flip()
+        (bigger as java.nio.Buffer).flip()
         appIn = bigger
     }
 
