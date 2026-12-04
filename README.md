@@ -109,6 +109,16 @@ Open the app, tap **Open Storage Lab (dev tool)**, pick a destination folder, th
 9. **Rotate during a copy** - Rotate the phone mid-copy: the copy is cancelled, the sink is aborted, and no staging document remains.
 10. **Kill the app mid-copy** - Force-stop the app during a large copy, then inspect the folder on a PC or with a file manager: record what is left (a `.part` document in `RENAME_ON_COMMIT`, a truncated final file in `DIRECT_WRITE`).
 
+## Getting a test APK from CI
+
+1. Open the **Actions** tab, then the latest **Android debug build** run.
+2. Under **Artifacts**, download `fluxshare-debug-apk`.
+3. Unzip it to get `app-debug.apk`.
+4. Install it on the phone (tap the file, or `adb install -r app-debug.apk`).
+5. Every CI build is signed with the same key, so a new APK installs over the old one.
+
+Two caveats: the first build after this change uses a new key, so uninstall the previously installed app once (otherwise Android refuses the install with a signature mismatch), and if the CI cache expires (after about 7 days unused) the next run creates a new key and you uninstall once more. The keystore and its password are never in the repository.
+
 ## License
 
 MIT License

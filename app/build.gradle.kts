@@ -19,6 +19,30 @@ android {
         compose = true
     }
 
+    // CI builds sign with a keystore restored from the Actions cache so every APK
+    // shares one key and installs over the previous one. The keystore and its
+    // password live only in the runner's cache, never in the repository; a local
+    // build has no such env var and keeps the default debug signing.
+    val ciDebugKeystore = System.getenv("FLUXSHARE_DEBUG_KEYSTORE")
+    if (ciDebugKeystore != null) {
+        signingConfigs {
+            create("ciDebug") {
+                storeFile = file(ciDebugKeystore)
+                storePassword = System.getenv("FLUXSHARE_DEBUG_STORE_PASSWORD")
+                keyAlias = System.getenv("FLUXSHARE_DEBUG_KEY_ALIAS")
+                keyPassword = System.getenv("FLUXSHARE_DEBUG_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (ciDebugKeystore != null) {
+                signingConfig = signingConfigs.getByName("ciDebug")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

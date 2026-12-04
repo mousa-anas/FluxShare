@@ -2,7 +2,7 @@ name: Android debug build
 on:
   workflow_dispatch:
   push:
-    branches: [feature/phase4b-saf-fixes]
+    branches: [main, 'feature/**']
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,36 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
+      # A cache hit restores the same keystore, so consecutive APKs share one key
+      # and a new build installs over the previous one. The cache misses after
+      # roughly 7 idle days, which creates a new key (uninstall once).
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.fluxshare-ci
+          key: fluxshare-debug-keystore-v1
+      - name: Create debug keystore if missing
+        run: |
+          mkdir -p ~/.fluxshare-ci
+          if [ ! -f ~/.fluxshare-ci/debug.keystore ]; then
+            openssl rand -hex 16 > ~/.fluxshare-ci/pass.txt
+            PASS="$(cat ~/.fluxshare-ci/pass.txt)"
+            keytool -genkeypair \
+              -keystore ~/.fluxshare-ci/debug.keystore \
+              -storetype PKCS12 \
+              -alias fluxsharedebug \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=FluxShare Debug"
+          fi
+          PASS="$(cat ~/.fluxshare-ci/pass.txt)"
+          echo "::add-mask::$PASS"
+          {
+            echo "FLUXSHARE_DEBUG_KEYSTORE=$HOME/.fluxshare-ci/debug.keystore"
+            echo "FLUXSHARE_DEBUG_STORE_PASSWORD=$PASS"
+            echo "FLUXSHARE_DEBUG_KEY_ALIAS=fluxsharedebug"
+            echo "FLUXSHARE_DEBUG_KEY_PASSWORD=$PASS"
+          } >> "$GITHUB_ENV"
       - name: Make gradlew executable
         run: chmod +x gradlew
       - name: Build debug APK
@@ -26,3 +56,4 @@ jobs:
         with:
           name: fluxshare-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
