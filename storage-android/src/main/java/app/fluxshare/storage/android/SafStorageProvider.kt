@@ -206,7 +206,10 @@ class SafStorageProvider(
             val document = createDocument(root, prefix + randomHex() + STAGING_SUFFIX) ?: continue
             acceptedStaging = variant
             val flags = SafDocuments.flags(contentResolver, document)
-            if (flags != null && (flags and DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0L) {
+            if (
+                flags != null &&
+                (flags and DocumentsContract.Document.FLAG_SUPPORTS_RENAME.toLong()) != 0L
+            ) {
                 return SinkSetup(
                     documentUri = document,
                     strategy = SafCommitStrategy.RENAME_ON_COMMIT,
