@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,8 +37,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import app.fluxshare.android.storage.DestinationPreferences
 import app.fluxshare.android.transfer.LocalAddress
@@ -471,15 +477,15 @@ fun TransferLabScreen(onClose: () -> Unit) {
             Text("Loading the dev identity...")
         } else {
             Text("Name: ${ready.localDevice.displayName}")
-            Text("Device ID: ${ready.identity.deviceId.value}")
-            Text(
+            LtrText("Device ID: ${ready.identity.deviceId.value}")
+            LtrText(
                 "Certificate fingerprint: " +
                     shortFingerprint(ready.identity.fingerprint.hex),
             )
         }
 
         // --------------------------------------------------------- permission
-        Text(
+        LtrText(
             text = "Local network permission: $permissionState",
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -517,21 +523,21 @@ fun TransferLabScreen(onClose: () -> Unit) {
             }
         }
         if (receiveProgressText.isNotEmpty()) {
-            Text(text = receiveProgressText, style = MaterialTheme.typography.bodyMedium)
+            LtrText(text = receiveProgressText, style = MaterialTheme.typography.bodyMedium)
         }
         if (receiveResult.isNotEmpty()) {
-            Text(text = "Receive: $receiveResult", style = MaterialTheme.typography.bodyMedium)
+            LtrText(text = "Receive: $receiveResult", style = MaterialTheme.typography.bodyMedium)
         }
         if (receiving && ready != null) {
             val addresses = remember(receiving) { localIpv4Addresses() }
             Text(text = "Peers connect to:", style = MaterialTheme.typography.bodySmall)
             addresses.forEach { address ->
-                Text(
+                LtrText(
                     text = "  ${address.interfaceName}: ${address.endpoint}",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Text(
+            LtrText(
                 text = "Receiver Device ID: ${ready.identity.deviceId.value}",
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -582,16 +588,16 @@ fun TransferLabScreen(onClose: () -> Unit) {
             }
         }
         if (sendProgressText.isNotEmpty()) {
-            Text(text = sendProgressText, style = MaterialTheme.typography.bodyMedium)
+            LtrText(text = sendProgressText, style = MaterialTheme.typography.bodyMedium)
         }
         if (sendResult.isNotEmpty()) {
-            Text(text = "Send: $sendResult", style = MaterialTheme.typography.bodyMedium)
+            LtrText(text = "Send: $sendResult", style = MaterialTheme.typography.bodyMedium)
         }
 
         // -------------------------------------------------------------- log
         Text(text = "Log", style = MaterialTheme.typography.titleSmall)
         if (log.isEmpty()) Text("(empty)", style = MaterialTheme.typography.bodySmall)
-        Text(
+        LtrText(
             text = log.joinToString("\n"),
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
@@ -662,8 +668,8 @@ private fun ApprovalDialog(offer: IncomingTransfer, onDecision: (TransferDecisio
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("From: ${offer.peer.displayName} (a name the sender declares itself)")
-                Text("Device ID: ${offer.peer.id.value}")
-                Text("Files: ${offer.files.size}, ${tFormatBytes(offer.totalBytes)} in total")
+                LtrText("Device ID: ${offer.peer.id.value}")
+                LtrText("Files: ${offer.files.size}, ${tFormatBytes(offer.totalBytes)} in total")
                 offer.files.forEach { file ->
                     Text(
                         text = "${file.name} - ${tFormatBytes(file.sizeBytes)}",
@@ -699,11 +705,14 @@ private fun PairingDialog(prompt: PairingPrompt, onAnswer: (Boolean) -> Unit) {
         title = { Text("Compare this code with the other phone") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
+                // The code is ASCII digits, so it is bidi-neutral: an Arabic (RTL)
+                // UI language would otherwise swap the two groups. Force LTR.
+                LtrText(
                     text = tGroupedCode(prompt.code.display),
                     style = MaterialTheme.typography.headlineMedium,
+                    fontFamily = FontFamily.Monospace,
                 )
-                Text("Device ID: ${prompt.deviceId.value}")
+                LtrText("Device ID: ${prompt.deviceId.value}")
                 Text(reason)
                 Text("The code must be identical on both phones before you continue.")
             }
@@ -715,6 +724,32 @@ private fun PairingDialog(prompt: PairingPrompt, onAnswer: (Boolean) -> Unit) {
             TextButton(onClick = { onAnswer(false) }) { Text("Codes do NOT match") }
         },
     )
+}
+
+/**
+ * Prints codes, ids, addresses and sizes in a forced left-to-right context.
+ *
+ * Digits, spaces, ':' and '/' are bidi-neutral, so on a phone whose UI language
+ * is RTL (Arabic) they inherit the layout direction and come out reordered:
+ * "12345 67890" renders as "67890 12345" and the slash in "1.0 MiB / 2.0 MiB"
+ * moves. Wrapping the text and pinning `textDirection` keeps the same order on
+ * both phones. The string itself is not changed.
+ */
+@Composable
+private fun LtrText(
+    text: String,
+    style: TextStyle = MaterialTheme.typography.bodyMedium,
+    color: Color = Color.Unspecified,
+    fontFamily: FontFamily? = null,
+) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Text(
+            text = text,
+            style = style.copy(textDirection = TextDirection.Ltr),
+            color = color,
+            fontFamily = fontFamily,
+        )
+    }
 }
 
 // ------------------------------------------------------------------- helpers
