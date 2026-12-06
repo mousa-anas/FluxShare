@@ -9,6 +9,12 @@
         Transfer Lab screen and is not needed on older releases.
     -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!--
+        Transfer Lab diagnostics: Wi-Fi signal strength, link speed and frequency
+        for the [diag] log line. Normal permission, granted at install; it grants
+        no location access and the log never records the SSID or BSSID.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <application
         android:allowBackup="true"

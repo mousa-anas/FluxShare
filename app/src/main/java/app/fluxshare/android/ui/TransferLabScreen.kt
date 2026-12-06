@@ -47,6 +47,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import app.fluxshare.android.diagnostics.DeviceFacts
+import app.fluxshare.android.diagnostics.RunLog
+import app.fluxshare.android.diagnostics.ThroughputSeries
+import app.fluxshare.android.diagnostics.labBytes
+import app.fluxshare.android.diagnostics.labSpeed
 import app.fluxshare.android.storage.DestinationPreferences
 import app.fluxshare.android.transfer.LocalAddress
 import app.fluxshare.android.transfer.PairingPrompt
@@ -78,8 +83,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -87,6 +94,10 @@ import javax.net.ssl.SSLContext
 
 /** Fixed receiving port, so the sender can type it without discovery. */
 private const val RECEIVE_PORT = 48484
+
+/** Suffix of the run log file on each side of a transfer. */
+private const val RECEIVER_LOG_SUFFIX = ".recv.log.txt"
+private const val SENDER_LOG_SUFFIX = ".send.log.txt"
 
 private const val MAX_LOG_LINES = 300
 
@@ -134,6 +145,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
     val preferences = remember { DestinationPreferences(context) }
     val approval = remember { ApprovalGate() }
     val log = remember { LabLog() }
+    // The environment block is the first thing in every run's log file, so it is
+    // read once and reused for each run instead of only at screen start.
+    val environment = remember { environmentLines() }
 
     var services by remember { mutableStateOf<TransferLabServices?>(null) }
     var treeUri by remember { mutableStateOf(preferences.loadValidated()) }
@@ -157,15 +171,18 @@ fun TransferLabScreen(onClose: () -> Unit) {
     var sendTransferId by remember { mutableStateOf<TransferId?>(null) }
     val sendState = remember { TransferPanelState() }
 
+    var testsRunning by remember { mutableStateOf(false) }
+
     fun append(line: String) {
         log.append(line)
     }
 
     val transferActive = receiving || sending
 
-    // A transfer that is running must not be interrupted by the screen turning off.
-    DisposableEffect(activity, transferActive) {
-        if (transferActive) {
+    // A transfer or a diagnostic test that is running must not be interrupted by
+    // the screen turning off.
+    DisposableEffect(activity, transferActive || testsRunning) {
+        if (transferActive || testsRunning) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -176,7 +193,7 @@ fun TransferLabScreen(onClose: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        environmentLines().forEach { append(it) }
+        environment.forEach { append(it) }
         append(
             "Transfer Lab (dev tool). Leaving this app can kill the transfer: " +
                 "there is no foreground service yet.",
@@ -285,6 +302,19 @@ fun TransferLabScreen(onClose: () -> Unit) {
         receiving = true
         receiveState.reset(status = "Listening")
         append("Starting the receiver in \"$folderLabel\".")
+        // The log file of this run: named once the sender offers a file, buffered
+        // in memory until then.
+        val startedAt = SystemClock.elapsedRealtime()
+        val receiveRunLog = RunLog(
+            context = context,
+            resolver = resolver,
+            treeUri = folder,
+            folderLabel = folderLabel,
+            environmentLines = environment,
+            startedAtMillis = startedAt,
+            screenAppend = { line -> log.appendScreen(line) },
+        )
+        log.runLog = receiveRunLog
         // Everything below runs on a worker dispatcher: receiving parses frames,
         // verifies SHA-256 and reports progress per chunk, which must never
         // happen on the main thread.
@@ -296,13 +326,20 @@ fun TransferLabScreen(onClose: () -> Unit) {
                     append("Could not listen on port $RECEIVE_PORT: ${tDescribe(bound.error)}")
                     receiving = false
                     receiveState.reset(status = "")
+                    receiveRunLog.close(RECEIVER_LOG_SUFFIX)
+                    log.runLog = null
                     return@launch
                 }
             }
             val tracker = TransferStatsTracker()
             val throttle = TransferThrottle()
-            val diagnostics = TransferDiagnostics("receive") { line -> append(line) }
+            val diagnostics = TransferDiagnostics("receive", context) { line -> append(line) }
             val diagnosticsJob = launch { diagnostics.tickLoop() }
+            val throughput = ThroughputSeries("receive", { line -> append(line) }, startedAt)
+            val flushJob = launch { receiveRunLog.pump() }
+            val sampleJob = launch { throughput.pump() }
+            var lastElapsedMillis = 0L
+            var lastBytes = 0L
             try {
                 append("Listening on TCP port $RECEIVE_PORT.")
                 val addresses = localIpv4Addresses()
@@ -322,15 +359,24 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 var lastState: TransferState? = null
                 receiver.receive(listener) { offer ->
                     // The offered names and sizes let the stats block name the
-                    // file being written.
+                    // file being written, and give this run's log file its name.
                     tracker.files = offer.files.map { file -> file.name to file.sizeBytes }
+                    receiveRunLog.open(
+                        baseName = offer.files.firstOrNull()?.name,
+                        fileCount = offer.files.size,
+                        suffix = RECEIVER_LOG_SUFFIX,
+                    )
                     approval.ask(offer)
                 }.collect { progress ->
-                    diagnostics.countProgressItem()
+                    diagnostics.recordProgress(progress.bytesTransferred)
+                    throughput.set(progress.bytesTransferred)
                     val now = System.currentTimeMillis()
                     if (progress.state != lastState) {
                         append("Receive state: ${progress.state}")
                         lastState = progress.state
+                        if (progress.state == TransferState.TRANSFERRING) throughput.begin()
+                        // Durable at every state change, not only every 2 s.
+                        receiveRunLog.flush()
                     }
                     val stats = tracker.update(progress, now)
                     if (throttle.shouldPublish(progress, now)) receiveState.publish(stats)
@@ -344,6 +390,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
                             stats.elapsedMillis,
                         )
                         receiveState.result = result
+                        lastElapsedMillis = stats.elapsedMillis
+                        lastBytes = progress.bytesTransferred
                         append(result)
                     }
                 }
@@ -358,6 +406,18 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 }
             } finally {
                 diagnosticsJob.cancel()
+                flushJob.cancel()
+                sampleJob.cancel()
+                withContext(NonCancellable) {
+                    throughput.stop()
+                    throughput.summaryLines(
+                        result = receiveState.result.ifEmpty { "no result" },
+                        elapsedMillis = lastElapsedMillis,
+                        bytes = lastBytes,
+                    ).forEach { line -> append(line) }
+                    receiveRunLog.close(RECEIVER_LOG_SUFFIX)
+                    log.runLog = null
+                }
                 runCatching { listener.close() }
                 receiving = false
             }
@@ -429,28 +489,55 @@ fun TransferLabScreen(onClose: () -> Unit) {
         sendEngine = engine
         sendTransferId = null
         append("Sending ${files.size} file(s) to $host:$port as device $idText.")
+        // The sender already knows the shared file's name, so its log file exists
+        // from the first line of the run.
+        val startedAt = SystemClock.elapsedRealtime()
+        val sendRunLog = RunLog(
+            context = context,
+            resolver = resolver,
+            treeUri = treeUri,
+            folderLabel = folderLabel,
+            environmentLines = environment,
+            startedAtMillis = startedAt,
+            screenAppend = { line -> log.appendScreen(line) },
+        )
+        log.runLog = sendRunLog
         // Sending writes frames, hashes and reports progress per chunk; on the
         // main thread that is what made the faster phone lag too.
         sendJob = scope.launch(Dispatchers.IO) {
             val tracker = TransferStatsTracker()
             tracker.files = transferFiles.map { file -> file.name to file.sizeBytes }
             val throttle = TransferThrottle()
-            val diagnostics = TransferDiagnostics("send") { line -> append(line) }
+            val diagnostics = TransferDiagnostics("send", context) { line -> append(line) }
             val diagnosticsJob = launch { diagnostics.tickLoop() }
+            val throughput = ThroughputSeries("send", { line -> append(line) }, startedAt)
+            val flushJob = launch { sendRunLog.pump() }
+            val sampleJob = launch { throughput.pump() }
             var lastState: TransferState? = null
+            var lastElapsedMillis = 0L
+            var lastBytes = 0L
             try {
+                sendRunLog.open(
+                    baseName = files.first().name,
+                    fileCount = files.size,
+                    suffix = SENDER_LOG_SUFFIX,
+                )
                 val request = TransferRequest(
                     peer = peer,
                     direction = TransferDirection.SEND,
                     files = transferFiles,
                 )
                 engine.execute(request).collect { progress ->
-                    diagnostics.countProgressItem()
+                    diagnostics.recordProgress(progress.bytesTransferred)
+                    throughput.set(progress.bytesTransferred)
                     sendTransferId = progress.transferId
                     val now = System.currentTimeMillis()
                     if (progress.state != lastState) {
                         append("Send state: ${progress.state}")
                         lastState = progress.state
+                        if (progress.state == TransferState.TRANSFERRING) throughput.begin()
+                        // Durable at every state change, not only every 2 s.
+                        sendRunLog.flush()
                     }
                     val stats = tracker.update(progress, now)
                     if (throttle.shouldPublish(progress, now)) sendState.publish(stats)
@@ -462,6 +549,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
                             stats.elapsedMillis,
                         )
                         sendState.result = result
+                        lastElapsedMillis = stats.elapsedMillis
+                        lastBytes = progress.bytesTransferred
                         append(result)
                     }
                 }
@@ -478,6 +567,18 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 }
             } finally {
                 diagnosticsJob.cancel()
+                flushJob.cancel()
+                sampleJob.cancel()
+                withContext(NonCancellable) {
+                    throughput.stop()
+                    throughput.summaryLines(
+                        result = sendState.result.ifEmpty { "no result" },
+                        elapsedMillis = lastElapsedMillis,
+                        bytes = lastBytes,
+                    ).forEach { line -> append(line) }
+                    sendRunLog.close(SENDER_LOG_SUFFIX)
+                    log.runLog = null
+                }
                 sending = false
                 sendEngine = null
                 sendTransferId = null
@@ -566,12 +667,12 @@ fun TransferLabScreen(onClose: () -> Unit) {
         Text("Destination: $folderLabel")
         Button(
             onClick = { chooseFolder.launch(null) },
-            enabled = !receiving,
+            enabled = !receiving && !testsRunning,
         ) {
             Text("Choose destination folder")
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { startReceiving() }, enabled = !receiving) {
+            Button(onClick = { startReceiving() }, enabled = !receiving && !testsRunning) {
                 Text("Start receiving")
             }
             OutlinedButton(onClick = { stopReceiving() }, enabled = receiving) {
@@ -620,7 +721,10 @@ fun TransferLabScreen(onClose: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             enabled = !sending,
         )
-        Button(onClick = { chooseFiles.launch(arrayOf("*/*")) }, enabled = !sending) {
+        Button(
+            onClick = { chooseFiles.launch(arrayOf("*/*")) },
+            enabled = !sending && !testsRunning,
+        ) {
             Text("Choose files")
         }
         if (picked.isEmpty()) {
@@ -633,11 +737,26 @@ fun TransferLabScreen(onClose: () -> Unit) {
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { startSending() }, enabled = !sending) { Text("Send") }
+            Button(onClick = { startSending() }, enabled = !sending && !testsRunning) {
+                Text("Send")
+            }
             OutlinedButton(onClick = { cancelSending() }, enabled = sending) {
                 Text("Cancel")
             }
         }
+
+        // -------------------------------------------------- diagnostic tests
+        DiagnosticTestsSection(
+            context = context,
+            resolver = resolver,
+            destination = treeUri,
+            destinationLabel = folderLabel,
+            environmentLines = environment,
+            labLog = log,
+            transferRunning = transferActive,
+            ensurePermission = { action -> ensureLocalNetworkPermission(action) },
+            onRunningChanged = { running -> testsRunning = running },
+        )
 
         // -------------------------------------------------------------- log
         LogPanel(log = log)
@@ -670,15 +789,30 @@ private class PickedFile(val uri: Uri, val name: String, val size: Long)
  * buffer is synchronized. [lines] is snapshot state: it may be written from any
  * thread and is read only by [LogPanel], which keeps progress ticks from
  * recomposing the rest of the screen.
+ *
+ * Every line also goes to the run's [RunLog] file when one is attached, so the
+ * tester can read the log after the app was killed or while the screen is
+ * unreadable. [appendScreen] is the file's own way back to the screen (for "log
+ * file write failed" style lines) and must not forward to the file again.
  */
-private class LabLog {
+internal class LabLog {
     private val lock = Any()
     private val buffer = ArrayList<String>(MAX_LOG_LINES)
+
+    /** The log file of the run in progress, if any. */
+    @Volatile
+    var runLog: RunLog? = null
 
     var lines: List<String> by mutableStateOf(emptyList())
         private set
 
     fun append(line: String) {
+        appendScreen(line)
+        runLog?.append(line)
+    }
+
+    /** Screen only; used by the log file itself to report its own failures. */
+    fun appendScreen(line: String) {
         synchronized(lock) {
             buffer.add(line)
             while (buffer.size > MAX_LOG_LINES) buffer.removeAt(0)
@@ -843,22 +977,34 @@ private class TransferThrottle(
  *
  * Used heap against the heap limit shows memory growth, the progress counter
  * shows how many samples the transfer produced, and the main-thread probe shows
- * how long the UI thread took to run work posted to it - the three candidates for
- * a slowdown that grows with the file size.
+ * how long the UI thread took to run work posted to it. The tick's own byte count
+ * and rate separate "the UI is fine, the transfer stalled" from "everything is
+ * slow", and the memory, GC, power and Wi-Fi figures cover the remaining suspects
+ * for a stall: memory pressure, a GC storm, battery saver and a weak radio.
+ *
+ * Every added figure is read through [fact], so an unavailable or restricted API
+ * prints `n/a` and can never break the transfer.
  */
 private class TransferDiagnostics(
     private val tag: String,
+    private val context: Context,
     private val append: (String) -> Unit,
 ) {
     private val itemsSinceTick = AtomicLong(0L)
+    private val bytesSoFar = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** Counts one received progress sample. */
-    fun countProgressItem() {
+    private var bytesAtLastTick = 0L
+    private var lastTickAtMillis = 0L
+
+    /** Counts one received progress sample and keeps the cumulative byte count. */
+    fun recordProgress(bytesTransferred: Long) {
         itemsSinceTick.incrementAndGet()
+        bytesSoFar.set(bytesTransferred)
     }
 
     suspend fun tickLoop() {
+        lastTickAtMillis = SystemClock.elapsedRealtime()
         try {
             while (true) {
                 delay(DIAGNOSTICS_INTERVAL_MILLIS)
@@ -875,9 +1021,26 @@ private class TransferDiagnostics(
         val usedMiB = (runtime.totalMemory() - runtime.freeMemory()) / MEBIBYTE
         val maxMiB = runtime.maxMemory() / MEBIBYTE
         val items = itemsSinceTick.getAndSet(0L)
+
+        val now = SystemClock.elapsedRealtime()
+        val bytes = bytesSoFar.get()
+        val elapsed = if (lastTickAtMillis == 0L) 0L else now - lastTickAtMillis
+        val tickBytes = if (bytes >= bytesAtLastTick) bytes - bytesAtLastTick else 0L
+        val tickRate = if (elapsed > 0L) tickBytes * 1000.0 / elapsed else 0.0
+        bytesAtLastTick = bytes
+        lastTickAtMillis = now
+
+        val devices = listOf(
+            fact { DeviceFacts.memory(context) },
+            fact { DeviceFacts.gc() },
+            fact { DeviceFacts.power(context) },
+            fact { DeviceFacts.wifi(context) },
+        ).joinToString(", ")
+
         append(
-            "[$tag diag] heap $usedMiB/$maxMiB MiB, " +
-                "progress items $items, main thread late $lateMillis ms",
+            "[$tag diag] heap $usedMiB/$maxMiB MiB, progress items $items, " +
+                "main thread late $lateMillis ms, tick ${labBytes(tickBytes)} " +
+                "(${labSpeed(tickRate)}), $devices",
         )
     }
 
@@ -891,6 +1054,13 @@ private class TransferDiagnostics(
         if (!posted) return -1L
         return withTimeoutOrNull(MAIN_PROBE_TIMEOUT_MILLIS) { answer.await() } ?: -1L
     }
+}
+
+/** Reads one diagnostic figure; a failure becomes `n/a` instead of an exception. */
+private inline fun fact(block: () -> String): String = try {
+    block()
+} catch (e: Exception) {
+    "n/a"
 }
 
 /**
@@ -1005,7 +1175,7 @@ private fun PairingDialog(prompt: PairingPrompt, onAnswer: (Boolean) -> Unit) {
  * both phones. The string itself is not changed.
  */
 @Composable
-private fun LtrText(
+internal fun LtrText(
     text: String,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
     color: Color = Color.Unspecified,

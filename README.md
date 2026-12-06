@@ -144,6 +144,61 @@ The manifest declares `INTERNET` and `ACCESS_LOCAL_NETWORK`. Android 17 blocks l
 11. Switch Wi-Fi off on one phone mid-transfer: clean error, and no leftover staging document in B's folder.
 12. On an Android 17 phone: deny the local-network permission once and confirm a clear message; grant it and continue.
 
+## Diagnostic tests and log files (Phase 5d)
+
+A real 361 MB transfer between an older phone (receiver, 4 GB RAM) and a newer one started normally, then collapsed to 0.1 and 0.0 MB/s after about 100 MB and never finished. The sender's own numbers said the UI was fine (`progress items 0`, main thread late 0-1 ms, heap ~200/384 MiB): the transfer itself had stalled. The suspect list was the Wi-Fi link, TLS/SHA-256 CPU cost on the old phone, the SAF write path, memory/GC pressure and power management. This phase adds the tools that separate them.
+
+### The three tests
+
+Open **Open Transfer Lab (dev tool)** and scroll to **Diagnostic tests (DEV TOOL)**. Each test shows the same stats block as a transfer (state, MiB done/total, current MB/s, average MB/s, elapsed) and writes its own log file. Each can be cancelled, keeps the screen on while it runs, and logs errors with the exception class and message.
+
+**A1. Network test - raw TCP, no TLS, no protocol, no files.** Plain English: does the radio itself slow down?
+
+- On one phone press **Start network test server**: it listens on TCP port 48485 (the lab's transfer port is 48484, so the two never collide), accepts one connection, discards the bytes and replies with an 8-byte big-endian count of what it received. Idle read timeout 30 s, at most 4 GiB counted.
+- On the other phone type the server's IP address and port 48485, choose 100 MiB, 512 MiB or 1 GiB and press **Run network test**. It sends that many bytes from one reusable 256 KiB buffer filled once with random bytes, closes its output side, reads the 8-byte reply and compares the two counts.
+- If this test also collapses at ~100 MB, the link or the phone's TCP stack is the cause; the app's TLS, framing, hashing and storage are not involved.
+
+**A2. CPU and crypto test - no network.** Plain English: can this phone's CPU keep up with the link?
+
+It measures SHA-256 (the integrity check every transfer performs) and AES-128-GCM encryption with a fresh 12-byte IV per 256 KiB chunk (the shape of every TLS record), each over 256 MiB, on a reused buffer. Compare its MB/s with the transfer's: if the link test reaches 15 MB/s but this reaches 4 MB/s, the old phone's CPU is the bottleneck.
+
+**A3. Disk write test - no network.** Plain English: is writing into the destination folder slow?
+
+It needs the persisted destination folder. It writes random data through the same `SafStorageProvider` sink the receiver uses, in 256 KiB chunks, then calls `abort()` and lists the folder again to prove that nothing was left behind (the result is in the log). If the network test is fast and this is slow, the document provider or the storage path is the cause.
+
+### Reading the throughput samples
+
+Every test and every transfer records a throughput sample once a second:
+
+```
+[00:41.002] [network-test.send sample] 9.84 MiB/s in the last 1.0 s (9.8 MiB moved, 402.1 MiB total)
+```
+
+Read them as a time series: a healthy link gives a flat band of samples. A collapse looks like a run of samples at 0.1 then 0.0 MiB/s, and the first such line's `[mm:ss.mmm]` stamp is the moment the problem starts. The environment block at the top of each log and the 2-second `[diag]` lines (heap, progress items, main-thread lateness, bytes moved in the tick, available memory, GC count and time, battery saver, thermal status, Wi-Fi RSSI/link speed/frequency) show what the phone was doing at that moment.
+
+At the end of every run the log gets a summary block: result, total bytes, elapsed time, average MB/s, the minimum and maximum per-second rate, how many seconds were below 0.2 MiB/s and when the first one was.
+
+### Where log files are written
+
+Every line is kept in memory (the last ~200 are also on screen) and written to a file, so a log survives the app being killed by an ANR.
+
+| Run | File name |
+| --- | --- |
+| Sending a transfer | `<first file name>.send.log.txt` |
+| Receiving a transfer | `<first file name>.recv.log.txt` |
+| Network test | `network-test.send.log.txt` / `network-test.recv.log.txt` |
+| CPU test | `cpu-test.log.txt` |
+| Disk test | `disk-test.log.txt` |
+
+- With several files in one transfer the base name gets `+N`, e.g. `holiday.mp4+2.send.log.txt` for three files.
+- The base name is sanitized with `FileNameSanitizer` and the whole name is capped at 100 UTF-8 bytes, keeping `.log.txt` at the end.
+- A run that ends before any offer arrives is named `receiver-session.recv.log.txt`.
+- The file goes into the persisted destination folder when the lab has one (the same SAF tree as received files), otherwise into the app's own folder, and the screen prints `Log file: <name> (saved in <folder>)`.
+- An existing name gets a counter before the suffix (`report.pdf (1).recv.log.txt`); an older log is never overwritten.
+- The file is rewritten in full (`wt`) at most every 2 s and at every state change, so the copy on disk is always complete. It is capped at 2 MiB: the first 200 lines are always kept, the oldest lines after them are dropped, and a single `[log truncated: N lines dropped]` line records how many went.
+- All file work happens on a background dispatcher inside `try`/`catch`; a failure prints `log file write failed: ...` once on screen and never slows or fails a transfer.
+- No pairing code, key material, password, certificate or Wi-Fi SSID/BSSID is ever written. No log leaves the phone automatically.
+
 ## Getting a test APK from CI
 
 1. Open the **Actions** tab, then the latest **Android debug build** run.
