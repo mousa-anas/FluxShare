@@ -7,6 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,7 +34,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,15 +76,36 @@ import app.fluxshare.transport.tcp.TcpTransport
 import app.fluxshare.transport.TransportEndpoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import javax.net.ssl.SSLContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
 
 /** Fixed receiving port, so the sender can type it without discovery. */
 private const val RECEIVE_PORT = 48484
 
 private const val MAX_LOG_LINES = 300
+
+/** Log lines kept on screen; the rest stay in memory only. */
+private const val MAX_LOG_RENDERED_LINES = 200
+
+/** How often the stats block may be refreshed while a transfer runs. */
+private const val PROGRESS_UI_INTERVAL_MILLIS = 250L
+
+/** Rolling window for the "current speed" figure. */
+private const val SPEED_WINDOW_MILLIS = 3_000L
+
+/** How often a running transfer appends a diagnostics line. */
+private const val DIAGNOSTICS_INTERVAL_MILLIS = 2_000L
+
+/** How long the diagnostics wait for the main thread to answer a probe. */
+private const val MAIN_PROBE_TIMEOUT_MILLIS = 10_000L
+
+private const val MEBIBYTE = 1024L * 1024L
 
 /** Android 17 gates local-network TCP on this runtime permission. */
 private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
@@ -96,9 +119,11 @@ private const val LOCAL_NETWORK_PERMISSION_SDK = 37
  * transfer engine and SAF document-provider storage. No discovery, no foreground
  * service, no Android Keystore identity yet.
  *
- * Long work runs in this screen's coroutine scope, so the screen does not
- * survive rotation: rotating the phone cancels the transfer (the receiver still
- * aborts its sink, so no staging document is left behind).
+ * Long work runs in this screen's coroutine scope on a worker dispatcher, so
+ * frame parsing, hashing and progress handling never block the UI thread. The
+ * screen still does not survive rotation: rotating the phone cancels the
+ * transfer (the receiver still aborts its sink, so no staging document is left
+ * behind).
  */
 @Composable
 fun TransferLabScreen(onClose: () -> Unit) {
@@ -108,7 +133,7 @@ fun TransferLabScreen(onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     val preferences = remember { DestinationPreferences(context) }
     val approval = remember { ApprovalGate() }
-    val log = remember { mutableStateListOf<String>() }
+    val log = remember { LabLog() }
 
     var services by remember { mutableStateOf<TransferLabServices?>(null) }
     var treeUri by remember { mutableStateOf(preferences.loadValidated()) }
@@ -120,8 +145,7 @@ fun TransferLabScreen(onClose: () -> Unit) {
 
     var receiving by remember { mutableStateOf(false) }
     var receiveJob by remember { mutableStateOf<Job?>(null) }
-    var receiveProgressText by remember { mutableStateOf("") }
-    var receiveResult by remember { mutableStateOf("") }
+    val receiveState = remember { TransferPanelState() }
 
     var peerIp by remember { mutableStateOf("") }
     var peerPort by remember { mutableStateOf(RECEIVE_PORT.toString()) }
@@ -131,12 +155,10 @@ fun TransferLabScreen(onClose: () -> Unit) {
     var sendJob by remember { mutableStateOf<Job?>(null) }
     var sendEngine by remember { mutableStateOf<TransferEngine?>(null) }
     var sendTransferId by remember { mutableStateOf<TransferId?>(null) }
-    var sendProgressText by remember { mutableStateOf("") }
-    var sendResult by remember { mutableStateOf("") }
+    val sendState = remember { TransferPanelState() }
 
     fun append(line: String) {
-        log.add(line)
-        while (log.size > MAX_LOG_LINES) log.removeAt(0)
+        log.append(line)
     }
 
     val transferActive = receiving || sending
@@ -261,19 +283,26 @@ fun TransferLabScreen(onClose: () -> Unit) {
         }
 
         receiving = true
-        receiveResult = ""
-        receiveProgressText = "Listening"
+        receiveState.reset(status = "Listening")
         append("Starting the receiver in \"$folderLabel\".")
-        receiveJob = scope.launch {
+        // Everything below runs on a worker dispatcher: receiving parses frames,
+        // verifies SHA-256 and reports progress per chunk, which must never
+        // happen on the main thread.
+        receiveJob = scope.launch(Dispatchers.IO) {
             val transport = TcpTransport()
             val listener = when (val bound = transport.listen(RECEIVE_PORT)) {
                 is FluxShareResult.Success -> bound.value
                 is FluxShareResult.Failure -> {
                     append("Could not listen on port $RECEIVE_PORT: ${tDescribe(bound.error)}")
                     receiving = false
+                    receiveState.reset(status = "")
                     return@launch
                 }
             }
+            val tracker = TransferStatsTracker()
+            val throttle = TransferThrottle()
+            val diagnostics = TransferDiagnostics("receive") { line -> append(line) }
+            val diagnosticsJob = launch { diagnostics.tickLoop() }
             try {
                 append("Listening on TCP port $RECEIVE_PORT.")
                 val addresses = localIpv4Addresses()
@@ -290,37 +319,47 @@ fun TransferLabScreen(onClose: () -> Unit) {
                         append("Dropped a connection: ${tDescribe(error)}")
                     },
                 )
-                var startedAtMillis = 0L
                 var lastState: TransferState? = null
-                receiver.receive(listener) { offer -> approval.ask(offer) }
-                    .collect { progress ->
-                        if (startedAtMillis == 0L) startedAtMillis = System.currentTimeMillis()
-                        if (progress.state != lastState) {
-                            append("Receive state: ${progress.state}")
-                            lastState = progress.state
-                        }
-                        receiveProgressText = tProgress(progress, startedAtMillis)
-                        if (progress.state.isFinal()) {
-                            val elapsed = System.currentTimeMillis() - startedAtMillis
-                            receiveResult = tResult(
-                                progress.state,
-                                progress.bytesTransferred,
-                                elapsed,
-                            )
-                            append(receiveResult)
-                        }
+                receiver.receive(listener) { offer ->
+                    // The offered names and sizes let the stats block name the
+                    // file being written.
+                    tracker.files = offer.files.map { file -> file.name to file.sizeBytes }
+                    approval.ask(offer)
+                }.collect { progress ->
+                    diagnostics.countProgressItem()
+                    val now = System.currentTimeMillis()
+                    if (progress.state != lastState) {
+                        append("Receive state: ${progress.state}")
+                        lastState = progress.state
                     }
+                    val stats = tracker.update(progress, now)
+                    if (throttle.shouldPublish(progress, now)) receiveState.publish(stats)
+                    if (progress.state.isFinal()) {
+                        // The final sample is published regardless of the
+                        // throttle, so the numbers left on screen are exact.
+                        receiveState.publish(stats)
+                        val result = tResult(
+                            progress.state,
+                            progress.bytesTransferred,
+                            stats.elapsedMillis,
+                        )
+                        receiveState.result = result
+                        append(result)
+                    }
+                }
             } catch (e: CancellationException) {
                 append("Receiving stopped by the user.")
-                receiveResult = "Stopped"
+                receiveState.result = "Stopped"
                 throw e
             } catch (e: Exception) {
                 append("Receive failed: ${tDescribe(e)}")
-                if (receiveResult.isEmpty()) receiveResult = "FAILED: ${tErrorText(e)}"
+                if (receiveState.result.isEmpty()) {
+                    receiveState.result = "FAILED: ${tErrorText(e)}"
+                }
             } finally {
+                diagnosticsJob.cancel()
                 runCatching { listener.close() }
                 receiving = false
-                receiveProgressText = ""
             }
         }
     }
@@ -386,13 +425,18 @@ fun TransferLabScreen(onClose: () -> Unit) {
         )
 
         sending = true
-        sendResult = ""
-        sendProgressText = "Connecting"
+        sendState.reset(status = "Connecting")
         sendEngine = engine
         sendTransferId = null
         append("Sending ${files.size} file(s) to $host:$port as device $idText.")
-        sendJob = scope.launch {
-            var startedAtMillis = 0L
+        // Sending writes frames, hashes and reports progress per chunk; on the
+        // main thread that is what made the faster phone lag too.
+        sendJob = scope.launch(Dispatchers.IO) {
+            val tracker = TransferStatsTracker()
+            tracker.files = transferFiles.map { file -> file.name to file.sizeBytes }
+            val throttle = TransferThrottle()
+            val diagnostics = TransferDiagnostics("send") { line -> append(line) }
+            val diagnosticsJob = launch { diagnostics.tickLoop() }
             var lastState: TransferState? = null
             try {
                 val request = TransferRequest(
@@ -401,29 +445,39 @@ fun TransferLabScreen(onClose: () -> Unit) {
                     files = transferFiles,
                 )
                 engine.execute(request).collect { progress ->
+                    diagnostics.countProgressItem()
                     sendTransferId = progress.transferId
-                    if (startedAtMillis == 0L) startedAtMillis = System.currentTimeMillis()
+                    val now = System.currentTimeMillis()
                     if (progress.state != lastState) {
                         append("Send state: ${progress.state}")
                         lastState = progress.state
                     }
-                    sendProgressText = tProgress(progress, startedAtMillis)
+                    val stats = tracker.update(progress, now)
+                    if (throttle.shouldPublish(progress, now)) sendState.publish(stats)
                     if (progress.state.isFinal()) {
-                        val elapsed = System.currentTimeMillis() - startedAtMillis
-                        sendResult = tResult(progress.state, progress.bytesTransferred, elapsed)
-                        append(sendResult)
+                        sendState.publish(stats)
+                        val result = tResult(
+                            progress.state,
+                            progress.bytesTransferred,
+                            stats.elapsedMillis,
+                        )
+                        sendState.result = result
+                        append(result)
                     }
                 }
             } catch (e: CancellationException) {
-                if (sendResult.isEmpty()) {
+                if (sendState.result.isEmpty()) {
                     append("Sending cancelled by the user.")
-                    sendResult = "Cancelled"
+                    sendState.result = "Cancelled"
                 }
                 throw e
             } catch (e: Exception) {
                 append("Send failed: ${tDescribe(e)}")
-                if (sendResult.isEmpty()) sendResult = "FAILED: ${tErrorText(e)}"
+                if (sendState.result.isEmpty()) {
+                    sendState.result = "FAILED: ${tErrorText(e)}"
+                }
             } finally {
+                diagnosticsJob.cancel()
                 sending = false
                 sendEngine = null
                 sendTransferId = null
@@ -436,7 +490,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
         val engine = sendEngine
         if (transferId != null && engine != null) {
             append("Cancel requested.")
-            scope.launch { engine.cancel(transferId) }
+            // Closing the session blocks on socket I/O, so it stays off Main.
+            scope.launch(Dispatchers.IO) { engine.cancel(transferId) }
         } else {
             append("Cancelling before the transfer started.")
             sendJob?.cancel()
@@ -507,6 +562,7 @@ fun TransferLabScreen(onClose: () -> Unit) {
 
         // ------------------------------------------------------------ receive
         Text(text = "Receive", style = MaterialTheme.typography.titleSmall)
+        TransferStatsBlock(panel = receiveState, label = "Receive")
         Text("Destination: $folderLabel")
         Button(
             onClick = { chooseFolder.launch(null) },
@@ -521,12 +577,6 @@ fun TransferLabScreen(onClose: () -> Unit) {
             OutlinedButton(onClick = { stopReceiving() }, enabled = receiving) {
                 Text("Stop")
             }
-        }
-        if (receiveProgressText.isNotEmpty()) {
-            LtrText(text = receiveProgressText, style = MaterialTheme.typography.bodyMedium)
-        }
-        if (receiveResult.isNotEmpty()) {
-            LtrText(text = "Receive: $receiveResult", style = MaterialTheme.typography.bodyMedium)
         }
         if (receiving && ready != null) {
             val addresses = remember(receiving) { localIpv4Addresses() }
@@ -545,6 +595,7 @@ fun TransferLabScreen(onClose: () -> Unit) {
 
         // --------------------------------------------------------------- send
         Text(text = "Send", style = MaterialTheme.typography.titleSmall)
+        TransferStatsBlock(panel = sendState, label = "Send")
         OutlinedTextField(
             value = peerIp,
             onValueChange = { peerIp = it },
@@ -587,21 +638,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 Text("Cancel")
             }
         }
-        if (sendProgressText.isNotEmpty()) {
-            LtrText(text = sendProgressText, style = MaterialTheme.typography.bodyMedium)
-        }
-        if (sendResult.isNotEmpty()) {
-            LtrText(text = "Send: $sendResult", style = MaterialTheme.typography.bodyMedium)
-        }
 
         // -------------------------------------------------------------- log
-        Text(text = "Log", style = MaterialTheme.typography.titleSmall)
-        if (log.isEmpty()) Text("(empty)", style = MaterialTheme.typography.bodySmall)
-        LtrText(
-            text = log.joinToString("\n"),
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-        )
+        LogPanel(log = log)
     }
 
     // ---------------------------------------------------------------- dialogs
@@ -623,6 +662,236 @@ fun TransferLabScreen(onClose: () -> Unit) {
 
 /** One picked document, resolved from `OpenableColumns` before sending. */
 private class PickedFile(val uri: Uri, val name: String, val size: Long)
+
+/**
+ * The screen's log: bounded, thread-safe and rendered only when it changed.
+ *
+ * Entries are appended from transfer coroutines on worker threads, so the
+ * buffer is synchronized. [lines] is snapshot state: it may be written from any
+ * thread and is read only by [LogPanel], which keeps progress ticks from
+ * recomposing the rest of the screen.
+ */
+private class LabLog {
+    private val lock = Any()
+    private val buffer = ArrayList<String>(MAX_LOG_LINES)
+
+    var lines: List<String> by mutableStateOf(emptyList())
+        private set
+
+    fun append(line: String) {
+        synchronized(lock) {
+            buffer.add(line)
+            while (buffer.size > MAX_LOG_LINES) buffer.removeAt(0)
+            lines = ArrayList(buffer)
+        }
+    }
+}
+
+/** One `(time, bytes)` sample for the rolling speed window. */
+private class SpeedSample(val timestampMillis: Long, val bytesTransferred: Long)
+
+/** The numbers shown for one side of the lab, already formatted for display. */
+private data class TransferStats(
+    val state: TransferState,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val currentBytesPerSecond: Double,
+    val averageBytesPerSecond: Double,
+    val elapsedMillis: Long,
+    val fileName: String?,
+) {
+    val percent: Int
+        get() = if (totalBytes <= 0L) 0 else ((bytesTransferred * 100) / totalBytes).toInt()
+}
+
+/**
+ * Progress state for one side of the lab.
+ *
+ * The screen hands this object to [TransferStatsBlock], which reads the
+ * properties itself; the root composable never reads them, so a progress update
+ * recomposes the stats block and nothing else.
+ */
+private class TransferPanelState {
+    var stats: TransferStats? by mutableStateOf(null)
+    var status: String by mutableStateOf("")
+    var result: String by mutableStateOf("")
+
+    fun reset(status: String) {
+        stats = null
+        this.status = status
+        result = ""
+    }
+
+    fun publish(stats: TransferStats) {
+        this.stats = stats
+        status = ""
+    }
+}
+
+/**
+ * Turns the per-chunk [TransferProgress] stream into the numbers the stats
+ * block shows. Runs on the transfer coroutine, never on the main thread.
+ */
+private class TransferStatsTracker {
+    /** Offered files in transfer order; empty until the manifest is known. */
+    var files: List<Pair<String, Long>> = emptyList()
+
+    private val samples = ArrayList<SpeedSample>()
+    private var transferringStartedAtMillis = 0L
+    private var bytesAtTransferStart = 0L
+
+    fun update(progress: TransferProgress, nowMillis: Long): TransferStats {
+        // The average starts at the first TRANSFERRING sample, so the pairing
+        // and approval wait never flatters the speed.
+        if (progress.state == TransferState.TRANSFERRING && transferringStartedAtMillis == 0L) {
+            transferringStartedAtMillis = nowMillis
+            bytesAtTransferStart = progress.bytesTransferred
+        }
+        // Samples are decimated to a few per second: one per 256 KiB chunk would
+        // allocate thousands of samples per second for no extra precision.
+        if (samples.isEmpty() ||
+            nowMillis - samples[samples.size - 1].timestampMillis >= SPEED_SAMPLE_INTERVAL_MILLIS
+        ) {
+            samples.add(SpeedSample(nowMillis, progress.bytesTransferred))
+            // Keep the newest sample still inside the window plus the one before
+            // it, which anchors the rate.
+            while (samples.size > 2 &&
+                nowMillis - samples[1].timestampMillis >= SPEED_WINDOW_MILLIS
+            ) {
+                samples.removeAt(0)
+            }
+        }
+        val windowMillis = if (samples.isEmpty()) 0L else nowMillis - samples[0].timestampMillis
+        val currentBytesPerSecond =
+            if (samples.size >= 2 && windowMillis >= MIN_SPEED_WINDOW_MILLIS) {
+                (progress.bytesTransferred - samples[0].bytesTransferred) / (windowMillis / 1000.0)
+            } else {
+                0.0
+            }
+        val elapsedMillis = if (transferringStartedAtMillis == 0L) {
+            0L
+        } else {
+            nowMillis - transferringStartedAtMillis
+        }
+        val averageBytesPerSecond = if (elapsedMillis >= MIN_SPEED_WINDOW_MILLIS) {
+            (progress.bytesTransferred - bytesAtTransferStart) / (elapsedMillis / 1000.0)
+        } else {
+            0.0
+        }
+        return TransferStats(
+            state = progress.state,
+            bytesTransferred = progress.bytesTransferred,
+            totalBytes = progress.totalBytes,
+            currentBytesPerSecond = currentBytesPerSecond,
+            averageBytesPerSecond = averageBytesPerSecond,
+            elapsedMillis = elapsedMillis,
+            fileName = currentFileName(files, progress.bytesTransferred),
+        )
+    }
+
+    /** The file the given cumulative byte count falls into, when it is known. */
+    private fun currentFileName(files: List<Pair<String, Long>>, bytes: Long): String? {
+        if (files.isEmpty()) return null
+        var consumed = 0L
+        for ((name, size) in files) {
+            if (bytes < consumed + size) return name
+            consumed += size
+        }
+        return files.last().first
+    }
+
+    private companion object {
+        /** Shortest span that still gives a stable rate. */
+        const val MIN_SPEED_WINDOW_MILLIS = 200L
+
+        /** One speed sample per this interval is enough for a 3 second window. */
+        const val SPEED_SAMPLE_INTERVAL_MILLIS = 100L
+    }
+}
+
+/**
+ * Decides which progress samples become UI state.
+ *
+ * A 300 MB file produces a sample every 256 KiB, roughly a thousand per second
+ * on a fast link; publishing each one rebuilt a string and recomposed the
+ * screen, which is what made it lag more and more. Only a state change, the end
+ * of the transfer or a sample at least [intervalMillis] after the last published
+ * one updates the UI.
+ */
+private class TransferThrottle(
+    private val intervalMillis: Long = PROGRESS_UI_INTERVAL_MILLIS,
+) {
+    private var lastPublishedAtMillis = 0L
+    private var lastState: TransferState? = null
+
+    fun shouldPublish(progress: TransferProgress, nowMillis: Long): Boolean {
+        val stateChanged = progress.state != lastState
+        if (!stateChanged && !progress.state.isFinal() &&
+            nowMillis - lastPublishedAtMillis < intervalMillis
+        ) {
+            return false
+        }
+        lastPublishedAtMillis = nowMillis
+        lastState = progress.state
+        return true
+    }
+}
+
+/**
+ * Appends one diagnostics line every [DIAGNOSTICS_INTERVAL_MILLIS] while a
+ * transfer runs, then stops.
+ *
+ * Used heap against the heap limit shows memory growth, the progress counter
+ * shows how many samples the transfer produced, and the main-thread probe shows
+ * how long the UI thread took to run work posted to it - the three candidates for
+ * a slowdown that grows with the file size.
+ */
+private class TransferDiagnostics(
+    private val tag: String,
+    private val append: (String) -> Unit,
+) {
+    private val itemsSinceTick = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Counts one received progress sample. */
+    fun countProgressItem() {
+        itemsSinceTick.incrementAndGet()
+    }
+
+    suspend fun tickLoop() {
+        try {
+            while (true) {
+                delay(DIAGNOSTICS_INTERVAL_MILLIS)
+                report()
+            }
+        } finally {
+            mainHandler.removeCallbacksAndMessages(null)
+        }
+    }
+
+    private suspend fun report() {
+        val lateMillis = mainThreadDelayMillis()
+        val runtime = Runtime.getRuntime()
+        val usedMiB = (runtime.totalMemory() - runtime.freeMemory()) / MEBIBYTE
+        val maxMiB = runtime.maxMemory() / MEBIBYTE
+        val items = itemsSinceTick.getAndSet(0L)
+        append(
+            "[$tag diag] heap $usedMiB/$maxMiB MiB, " +
+                "progress items $items, main thread late $lateMillis ms",
+        )
+    }
+
+    /** How long the main thread took to run a probe posted now; -1 when it never ran. */
+    private suspend fun mainThreadDelayMillis(): Long {
+        val answer = CompletableDeferred<Long>()
+        val postedAt = SystemClock.uptimeMillis()
+        val posted = mainHandler.post {
+            answer.complete(SystemClock.uptimeMillis() - postedAt)
+        }
+        if (!posted) return -1L
+        return withTimeoutOrNull(MAIN_PROBE_TIMEOUT_MILLIS) { answer.await() } ?: -1L
+    }
+}
 
 /**
  * Bridges [TransferReceiver]'s suspend approval callback to a dialog. One offer
@@ -752,6 +1021,75 @@ private fun LtrText(
     }
 }
 
+/**
+ * The stats block for one side of the lab, shown right under its section title.
+ *
+ * The panel is a parameter and its snapshot state is read here, inside this
+ * composable, so a 250 ms progress update recomposes these few lines instead of
+ * the whole screen and its log.
+ */
+@Composable
+private fun TransferStatsBlock(panel: TransferPanelState, label: String) {
+    val stats = panel.stats
+    val status = panel.status
+    val result = panel.result
+    if (stats == null && status.isEmpty() && result.isEmpty()) return
+    Text(text = "$label progress", style = MaterialTheme.typography.titleSmall)
+    if (stats == null) {
+        if (status.isNotEmpty()) {
+            LtrText(text = status, style = MaterialTheme.typography.bodyMedium)
+        }
+    } else {
+        LtrText(text = "State: ${stats.state}", style = MaterialTheme.typography.bodyMedium)
+        LtrText(
+            text = "${tFormatBytes(stats.bytesTransferred)} / " +
+                "${tFormatBytes(stats.totalBytes)} (${stats.percent} %)",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        LtrText(
+            text = "Current: ${tSpeed(stats.currentBytesPerSecond)}   " +
+                "Average: ${tSpeed(stats.averageBytesPerSecond)}",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        LtrText(
+            text = "Elapsed: " + String.format(Locale.US, "%.1f s", stats.elapsedMillis / 1000.0),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        stats.fileName?.let { name ->
+            // The name is the peer's text and may be right-to-left.
+            Text(text = "File: $name", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (result.isNotEmpty()) {
+        LtrText(text = "$label: $result", style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/**
+ * The log, rendered from the tail only and rebuilt only when an entry arrives.
+ *
+ * Joining the whole log on every recomposition was one of the costs of a
+ * progress update; here the joined text is remembered against the list identity,
+ * which changes only in [LabLog.append].
+ */
+@Composable
+private fun LogPanel(log: LabLog) {
+    val lines = log.lines
+    Text(text = "Log", style = MaterialTheme.typography.titleSmall)
+    if (lines.isEmpty()) {
+        Text("(empty)", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val rendered = remember(lines) {
+        lines.takeLast(MAX_LOG_RENDERED_LINES).joinToString("\n")
+    }
+    LtrText(
+        text = rendered,
+        style = MaterialTheme.typography.bodySmall,
+        fontFamily = FontFamily.Monospace,
+    )
+}
+
 // ------------------------------------------------------------------- helpers
 
 private val LocalAddress.endpoint: String get() = "$address:$RECEIVE_PORT"
@@ -802,11 +1140,8 @@ private fun tGroupedCode(display: String): String {
     return digits.substring(0, 5) + " " + digits.substring(5)
 }
 
-private fun tProgress(progress: TransferProgress, startedAtMillis: Long): String {
-    val elapsed = if (startedAtMillis > 0L) System.currentTimeMillis() - startedAtMillis else 0L
-    return "${progress.state}: ${tFormatBytes(progress.bytesTransferred)} / " +
-        "${tFormatBytes(progress.totalBytes)}" + tRate(progress.bytesTransferred, elapsed)
-}
+private fun tSpeed(bytesPerSecond: Double): String =
+    String.format(Locale.US, "%.1f MB/s", bytesPerSecond / 1_000_000.0)
 
 private fun tResult(state: TransferState, bytes: Long, elapsedMillis: Long): String {
     val outcome = when (state) {
