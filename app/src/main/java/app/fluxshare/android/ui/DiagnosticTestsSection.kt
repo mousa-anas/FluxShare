@@ -544,7 +544,7 @@ private suspend fun runOneTest(
             }
             try {
                 outcome = block(
-                    { state -> panel.setState(state) },
+                    { state -> panel.changeState(state) },
                     { done ->
                         throughput.set(done)
                         panel.update(done)
@@ -700,7 +700,7 @@ private class TestPanel {
         sampleBytes.add(0L)
     }
 
-    fun setState(state: String) {
+    fun changeState(state: String) {
         this.state = state
         lastPublishedAtMillis = 0L
     }
