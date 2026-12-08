@@ -199,6 +199,53 @@ Every line is kept in memory (the last ~200 are also on screen) and written to a
 - All file work happens on a background dispatcher inside `try`/`catch`; a failure prints `log file write failed: ...` once on screen and never slows or fails a transfer.
 - No pairing code, key material, password, certificate or Wi-Fi SSID/BSSID is ever written. No log leaves the phone automatically.
 
+## QR connection (Phase 6a)
+
+Typing the receiver's address, port and Device ID by hand is gone. Once **Start receiving** is pressed, the receiver shows a QR code under the address lines, plus a **Copy connection text** button. On the sending phone, **Scan QR** opens the camera and fills **Receiver IP address**, **Port** and **Receiver Device ID** from it; **Paste connection text** does the same on a phone without a usable camera. The manual fields still work exactly as before.
+
+### Link format
+
+```
+fluxshare://connect?v=1&id=<DeviceId>&n=<display name>&p=<port>&h=<ip1,ip2,...>
+```
+
+- `id` and `n` are percent-encoded UTF-8, so an Arabic model name or a character like `&`, `=`, `%` or `+` survives the round trip.
+- `p` is the listening port (48484); `h` is one to eight dotted-quad IPv4 literals: every non-loopback IPv4 address the receiver already showed, in order.
+- Parsing is strict: exactly `fluxshare://connect`, `v=1`, a non-blank Device ID, a port in 1..65535, one to eight IPv4 literals (**no host names, no IPv6, no DNS lookup** - the addresses are parsed by hand), a display name of at most 64 characters with control characters removed, and at most 512 characters of link text. Unknown parameters are ignored; a repeated known parameter is rejected.
+- The codec is pure JVM code in `:discovery` (`ConnectionLink`), with its own JVM tests. Nothing in `:security`, `:transfer`, `:transport` or `:protocol` changed, and the wire protocol and pairing algorithm are untouched.
+
+### What it proves, and what it does not
+
+It proves that scanning removes the typing: the three fields come from the receiver's own screen, and the sender dials the listed addresses in order (plain TCP connect, 2 s timeout each, no data sent) and keeps the first that answers.
+
+It carries **no secret**: the Device ID, the display name, the port and the local addresses are printed on the receiver's screen already, so logging and copying the link is safe. It does not authenticate anybody: the Device ID in the link is only a hint, and the existing TLS/identity check still rejects a peer whose certificate carries a different Device ID. The ten-digit pairing code is still compared by both people, so **the QR code does not replace that comparison yet** - a future security review may allow a scannable code to stand in for it, but this phase does not. It adds no discovery either: the address comes from the QR code, not from the network.
+
+Scanner details: CameraX `Preview` plus `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LATEST`, 640x480) feed ZXing's `MultiFormatReader` restricted to `QR_CODE`. The frame's Y plane is copied with its real `rowStride`, turned upright with `rotationDegrees` (the unturned frame is tried too, in case the device reports the wrong rotation). Only text this build's codec accepts closes the scanner; any other code is ignored with one log line (first 80 characters) and a sentence on screen. The camera is unbound when the scanner closes, and nothing keeps scanning after the first valid link. `CAMERA` is requested at scan time; denying it leaves the paste field as the way forward, and a phone without a camera still installs the app (`android.hardware.camera` is `required="false"`).
+
+### Manual checklist (QR connection)
+
+1. Phone B: **Start receiving**. A QR code appears under the address lines and the log says `QR link created for ... port 48484 (it holds no secrets)`.
+2. Phone A: **Scan QR**, allow the camera, point it at B's screen. B's name, port and Device ID appear, plus `Scanned: <name> (self-asserted name)`.
+3. The log shows `Probe <address>:48484 - connected` for the address that answered, then `Using <address>:48484`.
+4. **Send**: the transfer and the pairing behave exactly as they do without the QR code.
+5. Scan a QR code that is not a FluxShare link: the scanner stays open, the screen says why, the log gets one line of at most 80 characters.
+6. Press **Copy connection text** on B, paste it into A's **Paste connection text**, press **Use pasted link**: the same three fields are filled.
+7. Turn B's Wi-Fi off: the log says `No listed address answered (...)`, the first address stays in the field, and **Send** fails with the usual clean error.
+8. Deny the camera permission once: a clear message, no crash, the paste field still works.
+9. Press **Stop** while the QR code is shown: the code disappears with the rest of the address block.
+
+## Third-party licenses
+
+Bundled in the debug APK:
+
+| Library | Used for | License |
+| --- | --- | --- |
+| BouncyCastle (`bcpkix`, `bcprov`, `bcutil`) | X.509 identity certificates | Bouncy Castle Licence (MIT-style) |
+| ZXing core 3.5.3 | QR code encoding and decoding | Apache-2.0 |
+| CameraX 1.7.0 (`camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) | Camera preview and frame analysis | Apache-2.0 |
+
+TODO(M10): ship these notices with the app (an in-app licenses screen) instead of only in this file; the APK currently strips the duplicated `META-INF` license files.
+
 ## Getting a test APK from CI
 
 1. Open the **Actions** tab, then the latest **Android debug build** run.

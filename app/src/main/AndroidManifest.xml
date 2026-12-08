@@ -15,6 +15,23 @@
         no location access and the log never records the SSID or BSSID.
     -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!--
+        Phase 6a: the sender scans the receiver's QR code. Runtime permission,
+        requested from the scanner itself; the paste field works without it.
+    -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!--
+        The scanner is optional: a phone without a camera (or a tablet that only
+        has one facing the wrong way) can paste the connection text instead, so
+        the app must still install. CameraX works out the rest at runtime.
+    -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
 
     <application
         android:allowBackup="true"

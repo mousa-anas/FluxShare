@@ -50,8 +50,9 @@ android {
 
     // The BouncyCastle jars (bcpkix, bcutil, bcprov) each ship the same license
     // and notice files, so the APK merge would otherwise fail on duplicates.
-    // TODO(M10): ship third party licenses (BouncyCastle) through an in-app
-    // licenses screen or the README, since these bundled copies are stripped.
+    // TODO(M10): ship third party licenses (BouncyCastle, ZXing, CameraX)
+    // through an in-app licenses screen or the README, since these bundled copies
+    // are stripped.
     packaging {
         resources {
             excludes += setOf(
@@ -77,4 +78,13 @@ dependencies {
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.activity.compose)
+
+    // Phase 6a QR connection: ZXing encodes and decodes the QR code (pure Java,
+    // Apache-2.0), CameraX supplies the preview and the YUV frames (Apache-2.0).
+    // No Play Services and no ML Kit.
+    implementation(libs.zxing.core)
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
 }

@@ -1,6 +1,8 @@
 package app.fluxshare.android.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.LifecycleOwner
 import app.fluxshare.android.diagnostics.DeviceFacts
 import app.fluxshare.android.diagnostics.RunLog
 import app.fluxshare.android.diagnostics.ThroughputSeries
@@ -57,6 +60,7 @@ import app.fluxshare.android.transfer.LocalAddress
 import app.fluxshare.android.transfer.PairingPrompt
 import app.fluxshare.android.transfer.TransferLabServices
 import app.fluxshare.android.transfer.localIpv4Addresses
+import app.fluxshare.android.transfer.probeHosts
 import app.fluxshare.android.transfer.shortFingerprint
 import app.fluxshare.core.DeviceId
 import app.fluxshare.core.DevicePlatform
@@ -64,6 +68,7 @@ import app.fluxshare.core.FluxShareError
 import app.fluxshare.core.FluxShareResult
 import app.fluxshare.core.PeerDevice
 import app.fluxshare.core.TransferId
+import app.fluxshare.discovery.ConnectionLink
 import app.fluxshare.storage.TransferFile
 import app.fluxshare.storage.android.SafSourceProvider
 import app.fluxshare.storage.android.SafStorageProvider
@@ -164,6 +169,12 @@ fun TransferLabScreen(onClose: () -> Unit) {
     var peerIp by remember { mutableStateOf("") }
     var peerPort by remember { mutableStateOf(RECEIVE_PORT.toString()) }
     var peerDeviceId by remember { mutableStateOf("") }
+    // Phase 6a: the QR scanner dialog, the scanned display name, the paste field
+    // and the one visible line about the last scan.
+    var scannerOpen by remember { mutableStateOf(false) }
+    var scannedName by remember { mutableStateOf("") }
+    var pastedLink by remember { mutableStateOf("") }
+    var connectionMessage by remember { mutableStateOf("") }
     var picked by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
     var sending by remember { mutableStateOf(false) }
     var sendJob by remember { mutableStateOf<Job?>(null) }
@@ -239,6 +250,66 @@ fun TransferLabScreen(onClose: () -> Unit) {
         )
         permissionLauncher.launch(LOCAL_NETWORK_PERMISSION)
         return false
+    }
+
+    /**
+     * Applies a link (scanned or pasted): fills the three manual fields, then
+     * probes the listed addresses in order and keeps the first that answers.
+     *
+     * The link itself is logged: it holds the Device ID, the display name, the
+     * port and the receiver's local addresses, all of which the receiver prints
+     * on its own screen, so there is no secret in it. Pairing still compares the
+     * ten-digit code, and the TLS handshake still rejects a certificate whose
+     * Device ID differs from the one in the link.
+     */
+    fun useLink(link: ConnectionLink, source: String) {
+        peerDeviceId = link.deviceId.value
+        peerPort = link.port.toString()
+        peerIp = link.hosts.first()
+        scannedName = link.displayName
+        connectionMessage = ""
+        append(
+            "$source: ${link.hosts.joinToString(", ")} port ${link.port}, " +
+                "device ${link.deviceId.value}.",
+        )
+        runCatching { link.encode() }.getOrNull()?.let { text ->
+            append("Link text (no secrets in it): $text")
+        }
+        if (!ensureLocalNetworkPermission("probe the scanned address")) {
+            append(
+                "Not probing: the local network permission is missing. " +
+                    "Using ${link.hosts.first()} anyway.",
+            )
+            return
+        }
+        scope.launch {
+            val report = probeHosts(link.hosts, link.port)
+            report.attempts.forEach { attempt ->
+                append("Probe ${attempt.host}:${link.port} - ${attempt.outcome}")
+            }
+            val reachable = report.reachableHost
+            if (reachable == null) {
+                append(
+                    "No listed address answered (${link.hosts.joinToString(", ")}). " +
+                        "Using ${link.hosts.first()}.",
+                )
+            } else {
+                peerIp = reachable
+                append("Using $reachable:${link.port}.")
+            }
+        }
+    }
+
+    fun applyConnectionText(text: String, source: String) {
+        when (val parsed = ConnectionLink.parse(text)) {
+            is FluxShareResult.Failure -> {
+                val detail = parsed.error.message ?: "not a FluxShare connection link"
+                connectionMessage = detail
+                append("$source is not a FluxShare link: $detail [${tOneLine(text, 80)}]")
+            }
+
+            is FluxShareResult.Success -> useLink(parsed.value, source)
+        }
     }
 
     val chooseFolder = rememberLauncherForActivityResult(
@@ -692,11 +763,104 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 text = "Receiver Device ID: ${ready.identity.deviceId.value}",
                 style = MaterialTheme.typography.bodySmall,
             )
+            // Phase 6a: the same addresses, the port and this device's identity as
+            // a QR code, so the sender does not type any of it.
+            val linkHosts = remember(addresses) {
+                addresses.map { address -> address.address }
+                    .distinct()
+                    .take(ConnectionLink.MAX_HOSTS)
+            }
+            val linkText = remember(linkHosts, ready) {
+                if (linkHosts.isEmpty()) {
+                    null
+                } else {
+                    runCatching {
+                        ConnectionLink(
+                            deviceId = ready.identity.deviceId,
+                            displayName = ready.localDevice.displayName,
+                            port = RECEIVE_PORT,
+                            hosts = linkHosts,
+                        ).encode()
+                    }.getOrNull()
+                }
+            }
+            LaunchedEffect(linkText) {
+                if (linkText != null) {
+                    append(
+                        "QR link created for ${linkHosts.joinToString(", ")} " +
+                            "port $RECEIVE_PORT (it holds no secrets).",
+                    )
+                }
+            }
+            if (linkText == null) {
+                Text(
+                    text = "No QR code: this phone has no non-loopback IPv4 address.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                QrConnectCard(
+                    linkText = linkText,
+                    onCopy = {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        if (clipboard == null) {
+                            append("This phone has no clipboard service.")
+                        } else {
+                            clipboard.setPrimaryClip(
+                                ClipData.newPlainText("FluxShare connection", linkText),
+                            )
+                            append(
+                                "Connection text copied to the clipboard " +
+                                    "(it holds no secrets).",
+                            )
+                        }
+                    },
+                )
+            }
         }
 
         // --------------------------------------------------------------- send
         Text(text = "Send", style = MaterialTheme.typography.titleSmall)
         TransferStatsBlock(panel = sendState, label = "Send")
+        // Phase 6a: fill the three fields below from the receiver's QR code, or
+        // from the same text pasted in on a phone without a usable camera.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { scannerOpen = true },
+                enabled = !sending && !testsRunning,
+            ) {
+                Text("Scan QR")
+            }
+            OutlinedButton(
+                onClick = { applyConnectionText(pastedLink, "Pasted text") },
+                enabled = !sending && pastedLink.isNotBlank(),
+            ) {
+                Text("Use pasted link")
+            }
+        }
+        OutlinedTextField(
+            value = pastedLink,
+            onValueChange = { pastedLink = it },
+            label = { Text("Paste connection text") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !sending,
+        )
+        if (scannedName.isNotEmpty()) {
+            // The name is the other phone's own claim, not a verified identity;
+            // the Device ID is what the TLS handshake checks. Plain Text, not
+            // LtrText: the name may be right-to-left and must keep its direction.
+            Text(
+                text = "Scanned: $scannedName (self-asserted name)",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (connectionMessage.isNotEmpty()) {
+            Text(
+                text = connectionMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         OutlinedTextField(
             value = peerIp,
             onValueChange = { peerIp = it },
@@ -768,6 +932,23 @@ fun TransferLabScreen(onClose: () -> Unit) {
         ApprovalDialog(
             offer = offer,
             onDecision = { decision -> approval.decide(decision) },
+        )
+    }
+
+    if (scannerOpen) {
+        QrScannerDialog(
+            lifecycleOwner = activity as? LifecycleOwner,
+            onDismiss = { scannerOpen = false },
+            onLink = { link ->
+                scannerOpen = false
+                useLink(link, "Scanned QR code")
+            },
+            onInvalid = { text ->
+                append(
+                    "Ignored a QR code that is not a FluxShare link " +
+                        "[${tOneLine(text, 80)}]",
+                )
+            },
         )
     }
 
@@ -1353,6 +1534,12 @@ private fun tErrorText(error: Throwable): String = when (error) {
 
 private fun tDescribe(error: Throwable): String =
     "${error.javaClass.simpleName}: ${error.message}"
+
+/** Keeps scanned text on one short log line: no huge blobs, no line breaks. */
+private fun tOneLine(text: String, limit: Int): String =
+    text.replace(WHITESPACE, " ").trim().take(limit)
+
+private val WHITESPACE = Regex("\\s+")
 
 /** Reads display name and size of a picked document; `null` when incomplete. */
 private fun readPickedFile(resolver: ContentResolver, uri: Uri): PickedFile? {
