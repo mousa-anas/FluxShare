@@ -27,6 +27,9 @@ internal class TlsSecureSession(
     /** Cipher suite actually negotiated; tests assert that it is AEAD. */
     internal val negotiatedCipherSuite: String get() = channel.cipherSuite
 
+    /** Size of the reusable ciphertext buffer; exists for the write-path test. */
+    internal val netOutCapacityBytes: Int get() = channel.netOutCapacityBytes
+
     override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int =
         channel.read(buffer, offset, length)
 

@@ -64,6 +64,14 @@ internal class TlsChannel(
     val isOpen: Boolean get() = !closed.get() && session.isOpen
 
     /**
+     * Capacity of the reusable write-side ciphertext buffer.
+     *
+     * Exposed for the regression test that pins the buffer to the size of a
+     * single call instead of growing it once per write.
+     */
+    internal val netOutCapacityBytes: Int get() = netOut.capacity()
+
+    /**
      * Runs the TLS handshake to completion.
      *
      * @return the peer certificate, whose identity the caller must authenticate
@@ -148,7 +156,10 @@ internal class TlsChannel(
             engineLock.withLock {
                 val source = ByteBuffer.wrap(buffer, offset, length)
                 val records = length / MAX_TLS_PLAINTEXT_BYTES + 1
-                val required = length + records * MAX_TLS_RECORD_OVERHEAD_BYTES + netOut.capacity()
+                // The capacity already in hand is not part of what has to fit, so
+                // this reallocates only while netOut is smaller than one call's
+                // ciphertext and then reuses the buffer for every later call.
+                val required = length + records * MAX_TLS_RECORD_OVERHEAD_BYTES
                 if (netOut.capacity() < required) netOut = ByteBuffer.allocate(required)
                 (netOut as java.nio.Buffer).clear()
 

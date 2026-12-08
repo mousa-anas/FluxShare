@@ -382,6 +382,62 @@ class TlsSessionTest {
     }
 
     @Test
+    fun `writing many large chunks keeps the ciphertext buffer bounded`() = runBlocking {
+        withTimeout(180_000) {
+            val clientIdentity = testIdentity("netout-client")
+            val serverIdentity = testIdentity("netout-server")
+            val transport = TcpTransport()
+            val listener = transport.listen(0).getOrFail()
+            try {
+                val accepted = async(Dispatchers.IO) { listener.accept().getOrFail() }
+                val raw = transport
+                    .connect(TransportEndpoint("127.0.0.1", listener.endpoint.port))
+                    .getOrFail()
+                val rawServer = accepted.await()
+
+                val clientSecurity = DefaultSessionSecurity(
+                    clientIdentity,
+                    InMemoryPeerTrustStore(mapOf(serverIdentity.deviceId to serverIdentity.fingerprint)),
+                    { _, _, _ -> true },
+                )
+                val serverSecurity = DefaultSessionSecurity(
+                    serverIdentity,
+                    InMemoryPeerTrustStore(mapOf(clientIdentity.deviceId to clientIdentity.fingerprint)),
+                    { _, _, _ -> true },
+                )
+
+                val serverDeferred = async(Dispatchers.IO) { serverSecurity.acceptSecure(rawServer) }
+                val client = clientSecurity.secure(raw, serverIdentity.deviceId).getOrFail()
+                val server = serverDeferred.await().getOrFail()
+
+                val chunk = payload(NETOUT_CHUNK_BYTES, seed = 17)
+                val total = chunk.size * NETOUT_CHUNKS
+                val sent = ByteArray(total) { index -> chunk[index % chunk.size] }
+
+                val reader = async(Dispatchers.IO) { server.readExactly(total) }
+                repeat(NETOUT_CHUNKS) { client.write(chunk) }
+                val received = reader.await()
+
+                assertContentEquals(sent, received)
+
+                // The ciphertext buffer must be sized for one call and then
+                // reused, not reallocated larger on every write.
+                val capacity = (client as TlsSecureSession).netOutCapacityBytes
+                assertTrue(
+                    capacity < NETOUT_CAPACITY_LIMIT_BYTES,
+                    "netOut grew to $capacity bytes after ${total / (1 shl 20)} MiB in " +
+                        "$NETOUT_CHUNKS writes of $NETOUT_CHUNK_BYTES bytes",
+                )
+
+                client.close()
+                server.close()
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
     fun `cancelling a handshake closes the session and propagates`() = runBlocking {
         withTimeout(30_000) {
             val silent = SilentSession()
@@ -492,5 +548,16 @@ class TlsSessionTest {
             // of two, a third prompt must still be allowed.
             assertTrue(attempt("later-client") is FluxShareResult.Success)
         }
+    }
+
+    private companion object {
+        /** One call into [SecureSession.write] in the buffer-growth test. */
+        const val NETOUT_CHUNK_BYTES: Int = 256 * 1024
+
+        /** 200 chunks, about 50 MiB in total. */
+        const val NETOUT_CHUNKS: Int = 200
+
+        /** A buffer sized for one chunk stays far below this. */
+        const val NETOUT_CAPACITY_LIMIT_BYTES: Int = 2 * 1024 * 1024
     }
 }
