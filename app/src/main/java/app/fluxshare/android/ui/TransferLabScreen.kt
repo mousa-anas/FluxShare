@@ -21,11 +21,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,6 +45,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -51,6 +57,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.LifecycleOwner
 import app.fluxshare.android.diagnostics.DeviceFacts
+import app.fluxshare.android.diagnostics.FrameJankMeter
 import app.fluxshare.android.diagnostics.RunLog
 import app.fluxshare.android.diagnostics.ThroughputSeries
 import app.fluxshare.android.diagnostics.labBytes
@@ -104,13 +111,20 @@ private const val RECEIVE_PORT = 48484
 private const val RECEIVER_LOG_SUFFIX = ".recv.log.txt"
 private const val SENDER_LOG_SUFFIX = ".send.log.txt"
 
+/** Log lines kept in memory, for the file and for verbose mode. */
 private const val MAX_LOG_LINES = 300
 
-/** Log lines kept on screen; the rest stay in memory only. */
-private const val MAX_LOG_RENDERED_LINES = 200
+/** Log lines rendered on screen; the rest stay in the file only. */
+private const val MAX_LOG_RENDERED_LINES = 40
+
+/**
+ * Fixed height of the on-screen log. A lazy list needs a bounded height here:
+ * the screen itself scrolls, so an unbounded child cannot be measured.
+ */
+private val LOG_PANEL_HEIGHT = 220.dp
 
 /** How often the stats block may be refreshed while a transfer runs. */
-private const val PROGRESS_UI_INTERVAL_MILLIS = 250L
+private const val PROGRESS_UI_INTERVAL_MILLIS = 500L
 
 /** Rolling window for the "current speed" figure. */
 private const val SPEED_WINDOW_MILLIS = 3_000L
@@ -188,6 +202,11 @@ fun TransferLabScreen(onClose: () -> Unit) {
         log.append(line)
     }
 
+    /** File only, unless the verbose checkbox is on: samples, diags, environment. */
+    fun appendVerbose(line: String) {
+        log.appendVerbose(line)
+    }
+
     val transferActive = receiving || sending
 
     // A transfer or a diagnostic test that is running must not be interrupted by
@@ -204,7 +223,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        environment.forEach { append(it) }
+        // Phase 7b: the environment block (cipher suites and protocols) is long
+        // and never changes; it belongs in the log file, not the screen.
+        environment.forEach { line -> appendVerbose(line) }
         append(
             "Transfer Lab (dev tool). Leaving this app can kill the transfer: " +
                 "there is no foreground service yet.",
@@ -386,6 +407,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
             screenAppend = { line -> log.appendScreen(line) },
         )
         log.runLog = receiveRunLog
+        // Counts UI frames from the first moment of the run on the main thread.
+        val jank = FrameJankMeter()
+        jank.start()
         // Everything below runs on a worker dispatcher: receiving parses frames,
         // verifies SHA-256 and reports progress per chunk, which must never
         // happen on the main thread.
@@ -404,9 +428,13 @@ fun TransferLabScreen(onClose: () -> Unit) {
             }
             val tracker = TransferStatsTracker()
             val throttle = TransferThrottle()
-            val diagnostics = TransferDiagnostics("receive", context) { line -> append(line) }
+            val diagnostics = TransferDiagnostics(
+                tag = "receive",
+                context = context,
+                jankSummary = jank::summary,
+            ) { line -> appendVerbose(line) }
             val diagnosticsJob = launch { diagnostics.tickLoop() }
-            val throughput = ThroughputSeries("receive", { line -> append(line) }, startedAt)
+            val throughput = ThroughputSeries("receive", { line -> appendVerbose(line) }, startedAt)
             val flushJob = launch { receiveRunLog.pump() }
             val sampleJob = launch { throughput.pump() }
             var lastElapsedMillis = 0L
@@ -486,6 +514,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
                         elapsedMillis = lastElapsedMillis,
                         bytes = lastBytes,
                     ).forEach { line -> append(line) }
+                    append("UI frames: ${jank.summary()}")
+                    jank.stop()
                     receiveRunLog.close(RECEIVER_LOG_SUFFIX)
                     log.runLog = null
                 }
@@ -573,15 +603,22 @@ fun TransferLabScreen(onClose: () -> Unit) {
             screenAppend = { line -> log.appendScreen(line) },
         )
         log.runLog = sendRunLog
+        // Counts UI frames from the first moment of the run on the main thread.
+        val jank = FrameJankMeter()
+        jank.start()
         // Sending writes frames, hashes and reports progress per chunk; on the
         // main thread that is what made the faster phone lag too.
         sendJob = scope.launch(Dispatchers.IO) {
             val tracker = TransferStatsTracker()
             tracker.files = transferFiles.map { file -> file.name to file.sizeBytes }
             val throttle = TransferThrottle()
-            val diagnostics = TransferDiagnostics("send", context) { line -> append(line) }
+            val diagnostics = TransferDiagnostics(
+                tag = "send",
+                context = context,
+                jankSummary = jank::summary,
+            ) { line -> appendVerbose(line) }
             val diagnosticsJob = launch { diagnostics.tickLoop() }
-            val throughput = ThroughputSeries("send", { line -> append(line) }, startedAt)
+            val throughput = ThroughputSeries("send", { line -> appendVerbose(line) }, startedAt)
             val flushJob = launch { sendRunLog.pump() }
             val sampleJob = launch { throughput.pump() }
             var lastState: TransferState? = null
@@ -647,6 +684,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
                         elapsedMillis = lastElapsedMillis,
                         bytes = lastBytes,
                     ).forEach { line -> append(line) }
+                    append("UI frames: ${jank.summary()}")
+                    jank.stop()
                     sendRunLog.close(SENDER_LOG_SUFFIX)
                     log.runLog = null
                 }
@@ -963,6 +1002,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
 /** One picked document, resolved from `OpenableColumns` before sending. */
 private class PickedFile(val uri: Uri, val name: String, val size: Long)
 
+/** One log line and its sequence number, which is its key in the lazy list. */
+internal class LogLine(val seq: Long, val text: String)
+
 /**
  * The screen's log: bounded, thread-safe and rendered only when it changed.
  *
@@ -971,6 +1013,11 @@ private class PickedFile(val uri: Uri, val name: String, val size: Long)
  * thread and is read only by [LogPanel], which keeps progress ticks from
  * recomposing the rest of the screen.
  *
+ * **Two kinds of line.** [append] is for what the tester must see: state
+ * changes, errors, results, warnings and the `Log file:` line. [appendVerbose]
+ * is for the periodic noise - the throughput samples, the 2 s `[diag]` lines and
+ * the environment block - which goes to the file only unless [verbose] is on.
+ *
  * Every line also goes to the run's [RunLog] file when one is attached, so the
  * tester can read the log after the app was killed or while the screen is
  * unreadable. [appendScreen] is the file's own way back to the screen (for "log
@@ -978,24 +1025,44 @@ private class PickedFile(val uri: Uri, val name: String, val size: Long)
  */
 internal class LabLog {
     private val lock = Any()
-    private val buffer = ArrayList<String>(MAX_LOG_LINES)
+    private val buffer = ArrayList<LogLine>(MAX_LOG_LINES)
+    private var nextSeq = 0L
 
     /** The log file of the run in progress, if any. */
     @Volatile
     var runLog: RunLog? = null
 
-    var lines: List<String> by mutableStateOf(emptyList())
+    /**
+     * Shows the periodic lines on screen too, the way the lab worked before
+     * Phase 7b. Off at every screen start and not saved anywhere, so it applies
+     * to the current run only and never changes what the next run prints.
+     */
+    var verbose: Boolean by mutableStateOf(false)
+
+    var lines: List<LogLine> by mutableStateOf(emptyList())
         private set
 
+    /** A line the tester must see: screen and file. */
     fun append(line: String) {
         appendScreen(line)
+        runLog?.append(line)
+    }
+
+    /**
+     * A periodic line: always in the file, on screen only in verbose mode.
+     *
+     * Called from worker threads; reading plain snapshot state there is allowed
+     * and the write below goes through the same lock as [append].
+     */
+    fun appendVerbose(line: String) {
+        if (verbose) appendScreen(line)
         runLog?.append(line)
     }
 
     /** Screen only; used by the log file itself to report its own failures. */
     fun appendScreen(line: String) {
         synchronized(lock) {
-            buffer.add(line)
+            buffer.add(LogLine(nextSeq++, line))
             while (buffer.size > MAX_LOG_LINES) buffer.removeAt(0)
             lines = ArrayList(buffer)
         }
@@ -1130,8 +1197,8 @@ private class TransferStatsTracker {
  * A 300 MB file produces a sample every 256 KiB, roughly a thousand per second
  * on a fast link; publishing each one rebuilt a string and recomposed the
  * screen, which is what made it lag more and more. Only a state change, the end
- * of the transfer or a sample at least [intervalMillis] after the last published
- * one updates the UI.
+ * of the transfer or a sample at least [intervalMillis] (500 ms, Phase 7b)
+ * after the last published one updates the UI.
  */
 private class TransferThrottle(
     private val intervalMillis: Long = PROGRESS_UI_INTERVAL_MILLIS,
@@ -1169,6 +1236,8 @@ private class TransferThrottle(
 private class TransferDiagnostics(
     private val tag: String,
     private val context: Context,
+    /** `frames N, >32ms n, >100ms n, worst X ms`; safe to read from a worker. */
+    private val jankSummary: () -> String,
     private val append: (String) -> Unit,
 ) {
     private val itemsSinceTick = AtomicLong(0L)
@@ -1220,8 +1289,8 @@ private class TransferDiagnostics(
 
         append(
             "[$tag diag] heap $usedMiB/$maxMiB MiB, progress items $items, " +
-                "main thread late $lateMillis ms, tick ${labBytes(tickBytes)} " +
-                "(${labSpeed(tickRate)}), $devices",
+                "main thread late $lateMillis ms, ${jankSummary()}, " +
+                "tick ${labBytes(tickBytes)} (${labSpeed(tickRate)}), $devices",
         )
     }
 
@@ -1376,7 +1445,7 @@ internal fun LtrText(
  * The stats block for one side of the lab, shown right under its section title.
  *
  * The panel is a parameter and its snapshot state is read here, inside this
- * composable, so a 250 ms progress update recomposes these few lines instead of
+ * composable, so a 500 ms progress update recomposes these few lines instead of
  * the whole screen and its log.
  */
 @Composable
@@ -1417,28 +1486,67 @@ private fun TransferStatsBlock(panel: TransferPanelState, label: String) {
 }
 
 /**
- * The log, rendered from the tail only and rebuilt only when an entry arrives.
+ * The log: the last [MAX_LOG_RENDERED_LINES] lines, one row each, in a lazy list
+ * of fixed height.
  *
- * Joining the whole log on every recomposition was one of the costs of a
- * progress update; here the joined text is remembered against the list identity,
- * which changes only in [LabLog.append].
+ * Before Phase 7b the tail was joined into one string and laid out as one wide
+ * monospace block on every append, so each new line re-measured up to 200 lines
+ * of text on the main thread while a transfer was already loading the UI thread.
+ * A [LazyColumn] only lays out the visible rows, and a new line adds one row
+ * instead of a whole parallax of text.
+ *
+ * [LabLog.verbose] is read here, not in the screen root, so the checkbox only
+ * recomposes this panel. Lines are monospace and left-to-right (digits, sizes
+ * and addresses would otherwise reorder on an RTL phone).
  */
 @Composable
 private fun LogPanel(log: LabLog) {
-    val lines = log.lines
     Text(text = "Log", style = MaterialTheme.typography.titleSmall)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = log.verbose,
+            onCheckedChange = { checked -> log.verbose = checked },
+        )
+        Text(
+            text = "Show verbose log on screen (samples, diags, environment; " +
+                "this run only)",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    val lines = log.lines
     if (lines.isEmpty()) {
         Text("(empty)", style = MaterialTheme.typography.bodySmall)
         return
     }
-    val rendered = remember(lines) {
-        lines.takeLast(MAX_LOG_RENDERED_LINES).joinToString("\n")
+    val shown = remember(lines) {
+        if (lines.size <= MAX_LOG_RENDERED_LINES) {
+            lines
+        } else {
+            lines.subList(lines.size - MAX_LOG_RENDERED_LINES, lines.size)
+        }
     }
-    LtrText(
-        text = rendered,
-        style = MaterialTheme.typography.bodySmall,
-        fontFamily = FontFamily.Monospace,
-    )
+    val listState = rememberLazyListState()
+    LaunchedEffect(shown.lastOrNull()?.seq) {
+        if (shown.isNotEmpty()) listState.scrollToItem(shown.lastIndex)
+    }
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(LOG_PANEL_HEIGHT),
+        state = listState,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        itemsIndexed(shown, key = { _, line -> line.seq }) { _, line ->
+            LtrText(
+                text = line.text,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
 }
 
 // ------------------------------------------------------------------- helpers

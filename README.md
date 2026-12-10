@@ -174,13 +174,13 @@ Every test and every transfer records a throughput sample once a second:
 [00:41.002] [network-test.send sample] 9.84 MiB/s in the last 1.0 s (9.8 MiB moved, 402.1 MiB total)
 ```
 
-Read them as a time series: a healthy link gives a flat band of samples. A collapse looks like a run of samples at 0.1 then 0.0 MiB/s, and the first such line's `[mm:ss.mmm]` stamp is the moment the problem starts. The environment block at the top of each log and the 2-second `[diag]` lines (heap, progress items, main-thread lateness, bytes moved in the tick, available memory, GC count and time, battery saver, thermal status, Wi-Fi RSSI/link speed/frequency) show what the phone was doing at that moment.
+These samples go to the log file only (Phase 7b), so the screen stays light; tick **Show verbose log on screen** to see them live. Read them as a time series: a healthy link gives a flat band of samples. A collapse looks like a run of samples at 0.1 then 0.0 MiB/s, and the first such line's `[mm:ss.mmm]` stamp is the moment the problem starts. The environment block at the top of each log and the 2-second `[diag]` lines (heap, progress items, main-thread lateness, bytes moved in the tick, available memory, GC count and time, battery saver, thermal status, Wi-Fi RSSI/link speed/frequency) show what the phone was doing at that moment.
 
 At the end of every run the log gets a summary block: result, total bytes, elapsed time, average MB/s, the minimum and maximum per-second rate, how many seconds were below 0.2 MiB/s and when the first one was.
 
 ### Where log files are written
 
-Every line is kept in memory (the last ~200 are also on screen) and written to a file, so a log survives the app being killed by an ANR.
+Every line is kept in memory and written to a file, so a log survives the app being killed by an ANR. The screen shows the last 40 lines, and only the lines a tester must see (state changes, errors, results, warnings and `Log file:`) unless verbose mode is on - see the next section.
 
 | Run | File name |
 | --- | --- |
@@ -233,6 +233,46 @@ Scanner details: CameraX `Preview` plus `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LAT
 7. Turn B's Wi-Fi off: the log says `No listed address answered (...)`, the first address stays in the field, and **Send** fails with the usual clean error.
 8. Deny the camera permission once: a clear message, no crash, the paste field still works.
 9. Press **Stop** while the QR code is shown: the code disappears with the rest of the address block.
+
+## Light Transfer Lab while a transfer runs (Phase 7b)
+
+The transfer no longer allocates per chunk (Phase 7a), but the screen still stuttered while a 909 MiB transfer ran: the main thread was late by up to ~150 ms. The cause was in `:app` only; the transfer path, the wire format and the security code are unchanged.
+
+### On screen versus file only
+
+| Line | Screen | Log file |
+| --- | --- | --- |
+| State changes (`Receive state: TRANSFERRING`), errors, results, warnings, `Log file:` | yes | yes |
+| `[... sample]` throughput samples (one per second) | no | yes |
+| `[send diag]` / `[receive diag]` / `[test diag]` (one per 2 s) | no | yes |
+| The environment block at the start (model, SDK, TLS protocols, cipher suites) | no | yes |
+
+**Show verbose log on screen** puts the file-only lines on screen too, the way the lab worked before. It starts OFF at every screen start and is not saved, so it applies to the current run only and never changes what the next run prints.
+
+### The log panel
+
+The on-screen log is a `LazyColumn` with a fixed height of 220 dp and one row per line, up to the last 40 lines, with the line's own sequence number as its key. Before, the whole tail was joined into one string and laid out as one wide monospace block on every append, so one new line re-measured up to 200 lines of text on the main thread. Now a new line adds one row. Lines stay monospace and are forced left-to-right, so sizes, addresses and IDs do not reorder on an Arabic (RTL) phone.
+
+### The rest of the screen
+
+- **Diagnostic tests (DEV TOOL)** is collapsed by default. Press the header to open the network, CPU and disk tests; the choice is remembered for the session. A running test keeps running while the section is closed and still reports `[test diag]` lines to the file.
+- The transfer and test stats blocks are separate composables that read their own state, so a progress update recomposes those few lines only, not the screen. The panel is refreshed at most every **500 ms** now (was 250 ms).
+- The screen root reads no state that changes during a transfer, so a progress tick cannot recompose the sections above or below the stats.
+
+### UI frame counters (the jank meter)
+
+While a transfer or test runs, a `Choreographer.FrameCallback` on the main thread measures the time between two frames. Its counters appear in each `[diag]` line (file only) and in the end-of-run summary block as:
+
+```
+UI frames: frames 1834, >32ms 12, >100ms 1, worst 118.4 ms
+```
+
+- **frames**: frame intervals seen during the run. A 60 Hz screen gives about 60 per second.
+- **>32ms**: intervals longer than 32 ms - more than two frames at 60 Hz, so a frame budget was missed.
+- **>100ms**: intervals longer than 100 ms - a visible stutter.
+- **worst**: the longest interval of the run, in milliseconds.
+
+Read the counts against `frames`: `frames 900, >32ms 3, worst 41 ms` is healthy; `frames 300, >32ms 40, worst 150 ms` is the stutter a tester feels. Fewer frames only mean the screen was not drawing. The meter is unregistered when the run ends, is cancelled or fails. The older `main thread late N ms` figure in the same line stays: it measures how long the main thread took to run one posted probe, which is the same signal from a single hand-off.
 
 ## Data path allocation (Phase 7a)
 

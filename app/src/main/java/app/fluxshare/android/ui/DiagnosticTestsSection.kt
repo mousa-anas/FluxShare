@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -20,10 +21,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.fluxshare.android.diagnostics.DiagnosticTests
 import app.fluxshare.android.diagnostics.DeviceFacts
+import app.fluxshare.android.diagnostics.FrameJankMeter
 import app.fluxshare.android.diagnostics.RunLog
 import app.fluxshare.android.diagnostics.TestIo
 import app.fluxshare.android.diagnostics.ThroughputSeries
@@ -41,7 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** How often the test stats block may be refreshed; the same limit as a transfer. */
-private const val TEST_UI_INTERVAL_MILLIS = 250L
+private const val TEST_UI_INTERVAL_MILLIS = 500L
 
 /** Rolling window for the "current" test speed. */
 private const val TEST_SPEED_WINDOW_MILLIS = 3_000L
@@ -156,7 +159,11 @@ internal fun DiagnosticTestsSection(
                     runLog = runLog,
                     suffix = NETWORK_RECEIVER_LOG_SUFFIX,
                     startedAtMillis = startedAt,
-                    throughput = ThroughputSeries("network-test.recv", labLog::append, startedAt),
+                    throughput = ThroughputSeries(
+                        "network-test.recv",
+                        labLog::appendVerbose,
+                        startedAt,
+                    ),
                     panel = receiverPanel,
                     deviceSummary = { networkDeviceSummary(context) },
                 ) { reportState, reportProgress, throughput ->
@@ -233,7 +240,11 @@ internal fun DiagnosticTestsSection(
                     runLog = runLog,
                     suffix = NETWORK_SENDER_LOG_SUFFIX,
                     startedAtMillis = startedAt,
-                    throughput = ThroughputSeries("network-test.send", labLog::append, startedAt),
+                    throughput = ThroughputSeries(
+                        "network-test.send",
+                        labLog::appendVerbose,
+                        startedAt,
+                    ),
                     panel = senderPanel,
                     deviceSummary = { networkDeviceSummary(context) },
                 ) { reportState, reportProgress, throughput ->
@@ -299,7 +310,7 @@ internal fun DiagnosticTestsSection(
                     runLog = runLog,
                     suffix = TEST_LOG_SUFFIX,
                     startedAtMillis = startedAt,
-                    throughput = ThroughputSeries("cpu-test", labLog::append, startedAt),
+                    throughput = ThroughputSeries("cpu-test", labLog::appendVerbose, startedAt),
                     panel = cpuPanel,
                     deviceSummary = { localDeviceSummary(context) },
                 ) { reportState, reportProgress, throughput ->
@@ -359,7 +370,7 @@ internal fun DiagnosticTestsSection(
                     runLog = runLog,
                     suffix = TEST_LOG_SUFFIX,
                     startedAtMillis = startedAt,
-                    throughput = ThroughputSeries("disk-test", labLog::append, startedAt),
+                    throughput = ThroughputSeries("disk-test", labLog::appendVerbose, startedAt),
                     panel = diskPanel,
                     deviceSummary = { localDeviceSummary(context) },
                 ) { reportState, reportProgress, throughput ->
@@ -392,7 +403,34 @@ internal fun DiagnosticTestsSection(
 
     // ------------------------------------------------------------------- UI
 
-    Text(text = "Diagnostic tests (DEV TOOL)", style = MaterialTheme.typography.titleSmall)
+    // Collapsed by default (Phase 7b): the four test blocks are the tallest part
+    // of the screen, and each one re-laid out its text on every state change.
+    // The flag is remembered for this session; it is not saved to preferences.
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(
+            text = if (expanded) {
+                "Diagnostic tests (DEV TOOL) [hide]"
+            } else {
+                "Diagnostic tests (DEV TOOL) [show]"
+            },
+            style = MaterialTheme.typography.titleSmall,
+        )
+    }
+    if (!expanded) {
+        // Returning before the test blocks keeps their state out of the
+        // composition: a running test still reports through its panel, but
+        // nothing re-lays out this section while it is closed.
+        Text(
+            text = "Collapsed: press the header to open the network, CPU and disk " +
+                "tests." +
+                if (anyRunning) " A test is running; open the header to see its stats." else "",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        return
+    }
+
     Text(
         text = "Plain English: when a transfer crawls, these tests show which part is slow - " +
             "the Wi-Fi link, this phone's CPU, or writing into the folder. Run them on both " +
@@ -531,6 +569,9 @@ private suspend fun runOneTest(
         throughput: ThroughputSeries,
     ) -> String,
 ) {
+    // Counts UI frames for the whole test, from the first chunk to the summary.
+    val jank = FrameJankMeter()
+    jank.start()
     var outcome = "did not start"
     try {
         coroutineScope {
@@ -539,7 +580,8 @@ private suspend fun runOneTest(
             val diagnosticsJob = launch {
                 while (true) {
                     delay(TEST_DIAGNOSTICS_INTERVAL_MILLIS)
-                    labLog.append("[test diag] ${deviceSummary()}")
+                    // File only unless the verbose checkbox is on.
+                    labLog.appendVerbose("[test diag] ${deviceSummary()}")
                 }
             }
             try {
@@ -572,6 +614,8 @@ private suspend fun runOneTest(
                 elapsedMillis = SystemClock.elapsedRealtime() - startedAtMillis,
                 bytes = throughput.current(),
             ).forEach { line -> labLog.append(line) }
+            labLog.append("UI frames: ${jank.summary()}")
+            jank.stop()
             labLog.append("Test ended: $outcome")
             panel.finish(outcome, throughput.current())
             runLog.close(suffix)
@@ -632,7 +676,7 @@ private fun SizeChoice(selectedMiB: Long, enabled: Boolean, onSelect: (Long) -> 
 
 /**
  * The stats block of one test: the same figures as a transfer's block, read from
- * the panel here so a 250 ms update recomposes these lines only.
+ * the panel here so a 500 ms update recomposes these lines only.
  */
 @Composable
 private fun TestStatsBlock(panel: TestPanel, label: String) {
