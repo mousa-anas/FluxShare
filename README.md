@@ -234,6 +234,17 @@ Scanner details: CameraX `Preview` plus `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LAT
 8. Deny the camera permission once: a clear message, no crash, the paste field still works.
 9. Press **Stop** while the QR code is shown: the code disappears with the rest of the address block.
 
+## Data path allocation (Phase 7a)
+
+File content is streamed through buffers that are allocated once per session, not once per chunk:
+
+- **Sender.** `FluxFrameStream.writeData(fileIndex, offset, buffer, bufferOffset, length)` builds the 12-byte frame header and the `DATA` payload straight into one reusable write buffer and sends it with a single session write. The bytes on the wire are identical to `FluxFrameCodec.encode(FluxFrame.Data(...))`.
+- **Receiver.** `FluxFrameStream.readNext()` reads a `DATA` payload into one reusable buffer and returns `(fileIndex, offset, buffer, length)`. Other frame types still go through the normal decode path.
+- **Rule.** A chunk returned by `readNext()` is only valid until the next read on the same stream. The receiver writes it to the sink and updates the digest before it reads again; nothing may keep the array.
+- **Writers.** Both `write` and `writeData` take one mutex, so a control frame written while data is flowing cannot corrupt the shared buffer.
+
+`DataPathAllocationTest` sends 64 MiB over the real TLS loopback pair and checks the bytes allocated per 256 KiB chunk on each side. It skips itself when the JVM cannot report per-thread allocation.
+
 ## Third-party licenses
 
 Bundled in the debug APK:

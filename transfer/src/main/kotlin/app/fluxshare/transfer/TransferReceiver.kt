@@ -306,7 +306,7 @@ class TransferReceiver(
 
         while (index < manifest.files.size) {
             val entry = manifest.files[index]
-            val frame = withTransferTimeout(dataIdleTimeoutMillis, session) { stream.read() }
+            val next = withTransferTimeout(dataIdleTimeoutMillis, session) { stream.readNext() }
                 ?: throw ReceiverFailure(
                     FluxShareError.Unexpected(
                         "The sender disconnected after $index of ${manifest.files.size} files.",
@@ -314,17 +314,19 @@ class TransferReceiver(
                     reply = null,
                 )
 
-            when (frame) {
-                is FluxFrame.Data -> {
-                    if (frame.fileIndex != index) {
+            when (next) {
+                // The chunk view is only valid until the next read, so it is
+                // written and hashed here, before the loop reads again.
+                is FluxFrameStream.ReadResult.DataChunk -> {
+                    if (next.fileIndex != index) {
                         throw ReceiverFailure(
                             FluxShareError.ProtocolViolation(
-                                "Data for file ${frame.fileIndex} arrived while file $index was expected.",
+                                "Data for file ${next.fileIndex} arrived while file $index was expected.",
                             ),
                             ProtocolErrorCode.PROTOCOL_VIOLATION,
                         )
                     }
-                    if (frame.bytes.isEmpty()) {
+                    if (next.length == 0) {
                         throw ReceiverFailure(
                             FluxShareError.ProtocolViolation(
                                 "File \"${entry.name}\" received an empty data frame.",
@@ -332,15 +334,15 @@ class TransferReceiver(
                             ProtocolErrorCode.PROTOCOL_VIOLATION,
                         )
                     }
-                    if (frame.offset != offset) {
+                    if (next.offset != offset) {
                         throw ReceiverFailure(
                             FluxShareError.ProtocolViolation(
-                                "File \"${entry.name}\" chunk starts at ${frame.offset} instead of $offset.",
+                                "File \"${entry.name}\" chunk starts at ${next.offset} instead of $offset.",
                             ),
                             ProtocolErrorCode.PROTOCOL_VIOLATION,
                         )
                     }
-                    if (frame.bytes.size.toLong() > entry.sizeBytes - offset) {
+                    if (next.length.toLong() > entry.sizeBytes - offset) {
                         throw ReceiverFailure(
                             FluxShareError.ProtocolViolation(
                                 "File \"${entry.name}\" exceeds its declared size of ${entry.sizeBytes} bytes.",
@@ -350,12 +352,13 @@ class TransferReceiver(
                     }
 
                     val target = sink ?: openSink(entry)
-                    storageCall { target.write(frame.bytes) }
-                    hasher.update(frame.bytes)
-                    offset += frame.bytes.size
-                    reporter.advance(frame.bytes.size.toLong())
+                    storageCall { target.write(next.buffer, 0, next.length) }
+                    hasher.update(next.buffer, offset = 0, length = next.length)
+                    offset += next.length
+                    reporter.advance(next.length.toLong())
                 }
 
+                is FluxFrameStream.ReadResult.Frame -> when (val frame = next.frame) {
                 is FluxFrame.FileDigest -> {
                     if (frame.fileIndex != index) {
                         throw ReceiverFailure(
@@ -420,6 +423,7 @@ class TransferReceiver(
                     ),
                     ProtocolErrorCode.PROTOCOL_VIOLATION,
                 )
+                }
             }
         }
     }

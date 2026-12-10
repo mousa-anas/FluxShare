@@ -275,13 +275,15 @@ class DefaultTransferEngine(
                     // A receiver that stops reading must not stall the sender
                     // forever: the watchdog closes the session after the idle
                     // timeout and the write then fails with PeerUnavailable.
+                    // The frame is built into the stream's reusable buffer, so
+                    // the chunk is never copied into a fresh array.
                     withTransferTimeout(dataIdleTimeoutMillis, session) {
-                        stream.write(
-                            FluxFrame.Data(
-                                fileIndex = index,
-                                offset = offset,
-                                bytes = buffer.copyOf(read),
-                            ),
+                        stream.writeData(
+                            fileIndex = index,
+                            offset = offset,
+                            buffer = buffer,
+                            bufferOffset = 0,
+                            length = read,
                         )
                     }
                     digest.update(buffer, offset = 0, length = read)

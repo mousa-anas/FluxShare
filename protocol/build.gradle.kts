@@ -20,6 +20,9 @@ kotlin {
 dependencies {
     api(project(":core"))
     api(project(":transport"))
+    // Same library and version the other modules use; the stream needs a
+    // coroutine-aware lock so concurrent writers cannot share one buffer.
+    implementation(libs.kotlinx.coroutines.core)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinx.coroutines.core)
