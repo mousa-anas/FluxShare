@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
@@ -35,8 +36,10 @@ import java.util.concurrent.atomic.AtomicReference
  * (security failure, handshake or handshake-read timeout, malformed frame
  * before `HELLO`, peer disconnect, or a `HELLO` naming a device other than the
  * certificate's) is dropped and closed and the receiver accepts the next one.
- * [maxDroppedConnections] bounds that budget; above it the flow ends with the
- * last failure. A failure after a valid authenticated `HELLO` — manifest,
+ * [maxDroppedConnections] tunes that budget. Above it the receiver still keeps
+ * listening, but waits [DROPPED_CONNECTION_BACKOFF_MILLIS] before it accepts the
+ * next connection, so a flood of bad connections costs time but never ends a
+ * receiving session. A failure after a valid authenticated `HELLO` — manifest,
  * approval, data, confirmation — ends the transfer exactly as before.
  *
  * Connections are handled sequentially, which means a slow unauthenticated
@@ -105,8 +108,10 @@ class TransferReceiver(
     }
 
     /**
-     * Accepts connections until one transfer completes or fails, or until more
-     * than [maxDroppedConnections] connections failed before a valid `HELLO`.
+     * Accepts connections until one transfer completes or fails. A connection
+     * that fails before a valid `HELLO` is dropped and counted; after more than
+     * [maxDroppedConnections] drops the receiver still listens and pauses
+     * [DROPPED_CONNECTION_BACKOFF_MILLIS] before accepting again.
      *
      * The accepted session is owned and closed by this flow. The listener is
      * owned by the caller, except that cancelling the collecting coroutine
@@ -123,8 +128,16 @@ class TransferReceiver(
 
         val job = launch(start = CoroutineStart.LAZY) {
             var dropped = 0
+            var backOff = false
             try {
                 while (true) {
+                    // Pause after a drop, with the previous session already
+                    // closed, when the budget is spent. Cancelling the receiver
+                    // cancels this delay too.
+                    if (backOff) {
+                        backOff = false
+                        delay(DROPPED_CONNECTION_BACKOFF_MILLIS)
+                    }
                     val raw = listener.accept().orThrow()
                     sessionRef.set(raw)
 
@@ -215,10 +228,9 @@ class TransferReceiver(
                         if (!offerAccepted) {
                             dropped++
                             onConnectionDropped(error)
-                            if (dropped > maxDroppedConnections) {
-                                failure = error
-                                return@launch
-                            }
+                            // Never stop listening because of unauthenticated
+                            // peers; past the budget, slow down instead.
+                            backOff = dropped > maxDroppedConnections
                             continue
                         }
                         // A failure after a valid HELLO ends the transfer as before.
@@ -472,9 +484,16 @@ class TransferReceiver(
 
         /**
          * Connections that may fail before a valid authenticated `HELLO` before
-         * the receiver gives up and ends with the last failure.
+         * the receiver starts pausing between attempts. Reaching it never ends
+         * the flow.
          */
         const val DEFAULT_MAX_DROPPED_CONNECTIONS: Int = 20
+
+        /**
+         * Pause the receiver waits between accepted connections once more than
+         * [maxDroppedConnections] peers failed before a valid `HELLO`.
+         */
+        internal const val DROPPED_CONNECTION_BACKOFF_MILLIS: Long = 250L
 
         /** Byte budget for the self-asserted display name shown to the user. */
         internal const val MAX_DISPLAY_NAME_BYTES: Int = 128

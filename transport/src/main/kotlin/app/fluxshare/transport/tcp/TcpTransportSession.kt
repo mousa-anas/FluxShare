@@ -83,9 +83,12 @@ internal class TcpTransportSession(
     override suspend fun close() {
         // Always release the socket: `closed` may already have been set by EOF or
         // an I/O error, and returning early there would leak the socket.
+        //
+        // Do not flush here. A blocked write holds the output stream's monitor,
+        // and an emergency close must never wait for that write. Every
+        // successful write already flushed its bytes before it returned.
         closed.set(true)
         withContext(ioDispatcher) {
-            runCatching { output.flush() }
             socket.closeQuietly()
         }
     }

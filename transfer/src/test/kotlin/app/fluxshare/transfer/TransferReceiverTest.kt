@@ -512,38 +512,46 @@ class TransferReceiverTest {
     }
 
     @Test
-    fun `exceeding the drop budget ends with the last failure`() = runBlocking {
+    fun `exceeding the drop budget keeps listening and a later transfer succeeds`() = runBlocking {
         withTimeout(20_000) {
             val transport = TcpTransport()
             val listener = transport.listen(0).requireSuccess("listen")
             val storage = FakeStorage()
             val dropped = mutableListOf<FluxShareError>()
+            val payload = patterned(16, seed = 10)
+            val manifest = manifestOf(entryOf("file.bin", payload.size.toLong()))
             try {
-                val first = startClient(transport, listener.endpoint.port) { it.drain() }
-                delay(150)
                 val receiving = async(Dispatchers.IO) {
-                    runCatching {
-                        TransferReceiver(
-                            storage,
-                            passThroughSecurity(),
-                            handshakeTimeoutMillis = 200,
-                            maxDroppedConnections = 1,
-                            onConnectionDropped = { dropped += it },
-                        ).receive(listener) { TransferDecision.Accept }.toList()
-                    }
+                    TransferReceiver(
+                        storage,
+                        passThroughSecurity(),
+                        handshakeTimeoutMillis = 200,
+                        maxDroppedConnections = 1,
+                        onConnectionDropped = { dropped += it },
+                    ).receive(listener) { TransferDecision.Accept }.toList()
                 }
-                val second = startClient(transport, listener.endpoint.port) { it.drain() }
+                // More silent peers than the budget allows. Each is accepted in
+                // order, times out and is dropped; the receiver must stay open
+                // and pause briefly after the budget is spent.
+                repeat(3) {
+                    val silent = startClient(transport, listener.endpoint.port) { it.drain() }
+                    withTimeout(10_000) { silent.await() }
+                }
+                val peer = startClient(transport, listener.endpoint.port) { remote ->
+                    remote.greet()
+                    remote.offer(manifest)
+                    remote.expectFrame<FluxFrame.ManifestResponse>()
+                    remote.sendBytes(0, payload)
+                    remote.expectFrame<FluxFrame.TransferComplete>()
+                }
 
-                val outcome = receiving.await()
-                assertEquals(
-                    FluxShareError.PeerUnavailable,
-                    outcome.exceptionOrNull(),
-                    "the flow must end with the last dropped connection's failure",
-                )
-                assertEquals(2, dropped.size)
-                first.await()
-                second.await()
-                assertTrue(storage.createdSinks.isEmpty())
+                val received = receiving.await()
+                peer.await()
+
+                assertEquals(TransferState.COMPLETED, received.last().state)
+                assertEquals(3, dropped.size, "every dropped connection is reported")
+                assertTrue(dropped.all { it is FluxShareError.PeerUnavailable })
+                assertContentEquals(payload, storage.received("file.bin"))
             } finally {
                 listener.close()
             }

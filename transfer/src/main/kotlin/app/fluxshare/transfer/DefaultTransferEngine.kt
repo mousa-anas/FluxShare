@@ -88,11 +88,26 @@ class DefaultTransferEngine(
 
         return channelFlow {
             val transferId = TransferId.new()
+            // Build and validate the manifest before anything is opened: an
+            // invalid request must fail without a connection and without a
+            // single frame on the wire. The validator sums the sizes with
+            // Math.addExact and maps an overflow to ProtocolViolation, so the
+            // total used for progress is always a safe, checked value.
+            val manifest = ManifestValidator.validate(
+                transferId = transferId,
+                files = request.files.map { file ->
+                    ManifestEntry(
+                        name = file.name,
+                        sizeBytes = file.sizeBytes,
+                        mimeType = file.mimeType,
+                    )
+                },
+            )
             val out = channel
             val reporter = TransferProgressReporter(
                 out = out,
                 transferId = transferId,
-                totalBytes = request.files.sumOf { it.sizeBytes },
+                totalBytes = manifest.totalBytes,
             )
             val entry = ActiveTransfer()
             active[transferId] = entry
@@ -101,7 +116,8 @@ class DefaultTransferEngine(
             val job = launch(start = CoroutineStart.LAZY) {
                 var session: TransportSession? = null
                 try {
-                    val connected = connect(request, reporter, entry)
+                    reporter.emit(TransferState.CONNECTING)
+                    val connected = connect(request, entry)
                     session = connected
                     // Only protocol frames travel on the authenticated session.
                     val stream = FluxFrameStream(connected)
@@ -110,16 +126,6 @@ class DefaultTransferEngine(
                         stream.write(FluxFrame.Hello(localDevice))
                     }
 
-                    val manifest = ManifestValidator.validate(
-                        transferId = transferId,
-                        files = request.files.map { file ->
-                            ManifestEntry(
-                                name = file.name,
-                                sizeBytes = file.sizeBytes,
-                                mimeType = file.mimeType,
-                            )
-                        },
-                    )
                     withTransferTimeout(dataIdleTimeoutMillis, connected) {
                         stream.write(FluxFrame.Manifest(manifest))
                     }
@@ -193,11 +199,8 @@ class DefaultTransferEngine(
      */
     private suspend fun connect(
         request: TransferRequest,
-        reporter: TransferProgressReporter,
         entry: ActiveTransfer,
     ): SecureSession {
-        reporter.emit(TransferState.CONNECTING)
-
         val endpoint = when (val resolved = endpoints.resolve(request.peer)) {
             is FluxShareResult.Success -> resolved.value
             is FluxShareResult.Failure -> throw resolved.error

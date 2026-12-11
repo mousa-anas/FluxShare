@@ -122,6 +122,37 @@ class TcpTransportTest {
         }
     }
 
+    @Test
+    fun `close returns and unblocks a write while the peer stops reading`() = runBlocking<Unit> {
+        withTimeout(30_000) {
+            val transport = TcpTransport()
+            val listener = transport.listen(0).requireSuccess()
+            try {
+                val accepted = async(Dispatchers.IO) { listener.accept().requireSuccess() }
+                val client = transport.connect(
+                    TransportEndpoint("127.0.0.1", listener.endpoint.port),
+                ).requireSuccess()
+                // The peer holds the socket open but never reads, so the kernel
+                // buffers fill and this write really blocks.
+                val server = accepted.await()
+                val payload = ByteArray(16 * 1024 * 1024)
+                val writer = launch(Dispatchers.IO) {
+                    runCatching { client.write(payload) }
+                }
+                delay(1_000)
+                assertFalse(writer.isCompleted, "the write must still be blocked")
+
+                withTimeout(5_000) { client.close() }
+
+                withTimeout(5_000) { writer.join() }
+                assertFalse(client.isOpen, "close must mark the session closed")
+                server.close()
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
     private suspend fun readExactly(session: TransportSession, size: Int): ByteArray {
         val buffer = ByteArray(size)
         var read = 0

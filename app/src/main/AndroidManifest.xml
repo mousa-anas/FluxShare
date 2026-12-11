@@ -33,8 +33,14 @@
         android:name="android.hardware.camera.any"
         android:required="false" />
 
+    <!--
+        The device identity must never leave the phone in a backup: a restored
+        copy of its certificate and keys is a second identity for one device.
+        Keystore work (M5) replaces this policy with a key that cannot be
+        exported at all.
+    -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.FluxShare">

@@ -50,6 +50,10 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Make gradlew executable
         run: chmod +x gradlew
+      - name: Run JVM tests
+        run: >-
+          ./gradlew :protocol:test :transport:test :security:test :transfer:test
+          :storage:test :discovery:test --no-daemon --max-workers=2 --console=plain
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --console=plain --stacktrace
       - uses: actions/upload-artifact@v4

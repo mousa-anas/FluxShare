@@ -7,7 +7,10 @@ import app.fluxshare.protocol.IncrementalSha256
 import app.fluxshare.protocol.ProtocolErrorCode
 import app.fluxshare.storage.StorageProvider
 import app.fluxshare.storage.TransferFile
+import app.fluxshare.transport.Transport
 import app.fluxshare.transport.TransportEndpoint
+import app.fluxshare.transport.TransportListener
+import app.fluxshare.transport.TransportSession
 import app.fluxshare.transport.tcp.TcpTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
@@ -22,6 +25,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class TransferEngineTest {
 
@@ -496,6 +500,73 @@ class TransferEngineTest {
             }
         }
     }
+
+    @Test
+    fun `an invalid manifest opens no connection and sends no frame`() = runBlocking {
+        val storage = FakeStorage()
+        // Two names that collide after case folding are rejected by the
+        // manifest validator, before any socket work.
+        val files = listOf(
+            TransferFile("a", "report.txt", 1),
+            TransferFile("b", "REPORT.TXT", 1),
+        )
+        val transport = NoConnectTransport()
+
+        assertFailsWith<FluxShareError.ProtocolViolation> {
+            engineWith(transport, storage).execute(requestOf(files)).toList()
+        }
+
+        assertEquals(0, transport.connectCalls, "no connection may be opened")
+        assertTrue(storage.openedSources.isEmpty(), "no file may be read")
+    }
+
+    @Test
+    fun `an overflowing total size is rejected before connecting`() = runBlocking {
+        val storage = FakeStorage()
+        val files = listOf(
+            TransferFile("a", "a.bin", Long.MAX_VALUE),
+            TransferFile("b", "b.bin", 1),
+        )
+        val transport = NoConnectTransport()
+
+        val error = assertFailsWith<FluxShareError.ProtocolViolation> {
+            engineWith(transport, storage).execute(requestOf(files)).toList()
+        }
+
+        assertTrue(
+            error.detail.contains("overflows"),
+            "expected the manifest overflow error, was: ${error.detail}",
+        )
+        assertEquals(0, transport.connectCalls, "no connection may be opened")
+        assertTrue(storage.openedSources.isEmpty(), "no file may be read")
+    }
+
+    /** Fails the test if the engine dials before it validated the request. */
+    private class NoConnectTransport : Transport {
+        var connectCalls = 0
+
+        override val name: String = "no-connect"
+
+        override suspend fun connect(endpoint: TransportEndpoint): FluxShareResult<TransportSession> {
+            connectCalls++
+            fail("connect() must not be called for an invalid manifest")
+        }
+
+        override suspend fun listen(port: Int): FluxShareResult<TransportListener> =
+            FluxShareResult.Failure(FluxShareError.NetworkUnavailable)
+    }
+
+    private suspend fun engineWith(transport: Transport, storage: StorageProvider) =
+        DefaultTransferEngine(
+            transport = transport,
+            storage = storage,
+            localDevice = LOCAL_DEVICE,
+            localIdentity = testIdentity(LOCAL_DEVICE.id.value),
+            security = passThroughSecurity(),
+            endpoints = PeerEndpointResolver {
+                FluxShareResult.Success(TransportEndpoint("127.0.0.1", 1))
+            },
+        )
 
     private fun requestOf(files: List<TransferFile>) = TransferRequest(
         peer = REMOTE_DEVICE,

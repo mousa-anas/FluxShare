@@ -45,6 +45,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.LifecycleOwner
 import app.fluxshare.core.FluxShareResult
 import app.fluxshare.discovery.ConnectionLink
+import app.fluxshare.discovery.QrGrayPlane
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -304,19 +305,14 @@ private class QrAnalyzer(private val onDecoded: (String) -> Boolean) : ImageAnal
         val plane = image.planes.firstOrNull() ?: return null
         val width = image.width
         val height = image.height
-        if (width <= 0 || height <= 0) return null
-        val buffer = plane.buffer
-        val rowStride = plane.rowStride
-        if (rowStride < width) return null
-        // Every row plus the width of the last one must be inside the buffer.
-        if ((height - 1) * rowStride + width > buffer.limit()) return null
-        val pixels = ByteArray(width * height)
-        val row = ByteArray(rowStride)
-        for (y in 0 until height) {
-            buffer.position(y * rowStride)
-            buffer.get(row, 0, rowStride)
-            System.arraycopy(row, 0, pixels, y * width, width)
-        }
+        // The pure copy lives in :discovery so a JVM test can cover it. It reads
+        // only `width` bytes for the last row: a plane can end there.
+        val pixels = QrGrayPlane.copy(
+            width = width,
+            height = height,
+            rowStride = plane.rowStride,
+            plane = plane.buffer,
+        ) ?: return null
         return GrayFrame(pixels, width, height)
     }
 
