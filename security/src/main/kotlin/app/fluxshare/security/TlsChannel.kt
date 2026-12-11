@@ -54,6 +54,24 @@ internal class TlsChannel(
     /** Reused by the single writer only. */
     private var netOut: ByteBuffer = ByteBuffer.allocate(engine.session.packetBufferSize)
 
+    /**
+     * Reused source view of the caller's array for [write].
+     *
+     * Owner: the single writer coroutine that holds [writeLock]; the wrapper is
+     * only touched between taking that lock and releasing it, so it never
+     * escapes to the reader or to another writer.
+     *
+     * Thread safety: every [write] runs under [writeLock], and the engine only
+     * consumes the wrapper during that same call (no reference is kept). A
+     * wrapper is bound to one array, so a different array replaces it; the
+     * transfer data path reuses one chunk buffer, so it is allocated once per
+     * channel.
+     */
+    private var plaintextSource: ByteBuffer? = null
+
+    /** Array [plaintextSource] wraps; compared by identity. */
+    private var plaintextArray: ByteArray? = null
+
     /** Reused by the single reader only; filled outside [engineLock]. */
     private val readBuffer = ByteArray(engine.session.packetBufferSize)
 
@@ -154,7 +172,7 @@ internal class TlsChannel(
             }
 
             engineLock.withLock {
-                val source = ByteBuffer.wrap(buffer, offset, length)
+                val source = sourceBuffer(buffer, offset, length)
                 val records = length / MAX_TLS_PLAINTEXT_BYTES + 1
                 // The capacity already in hand is not part of what has to fit, so
                 // this reallocates only while netOut is smaller than one call's
@@ -449,6 +467,27 @@ internal class TlsChannel(
             .getOrElse { throw FluxShareError.SecurityFailure }
         return peer.firstOrNull() as? X509Certificate
             ?: throw FluxShareError.SecurityFailure
+    }
+
+    /**
+     * Returns a [ByteBuffer] over `[offset, offset + length)` of [buffer].
+     *
+     * Reuses the channel's wrapper when the same array is written again, which
+     * is the normal data-path case; only the cursor moves. The caller must hold
+     * [writeLock]. See [plaintextSource] for the ownership rules.
+     */
+    private fun sourceBuffer(buffer: ByteArray, offset: Int, length: Int): ByteBuffer {
+        val cached = plaintextSource
+        if (cached != null && plaintextArray === buffer) {
+            (cached as java.nio.Buffer).clear()
+            (cached as java.nio.Buffer).position(offset)
+            (cached as java.nio.Buffer).limit(offset + length)
+            return cached
+        }
+        val wrapped = ByteBuffer.wrap(buffer, offset, length)
+        plaintextArray = buffer
+        plaintextSource = wrapped
+        return wrapped
     }
 
     private fun requireRange(buffer: ByteArray, offset: Int, length: Int) {

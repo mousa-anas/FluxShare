@@ -285,6 +285,8 @@ File content is streamed through buffers that are allocated once per session, no
 
 `DataPathAllocationTest` sends 64 MiB over the real TLS loopback pair and checks the bytes allocated per 256 KiB chunk on each side. It skips itself when the JVM cannot report per-thread allocation.
 
+`TlsChannel.write` no longer creates a `ByteBuffer` wrapper per call: the single writer reuses one wrapper for the array it is given, and the transfer data path always writes through the same chunk buffer. `DataPathLoopbackTest` prints the same per-chunk numbers and also checks the received SHA-256 against the sent bytes.
+
 ## Third-party licenses
 
 Bundled in the debug APK:
