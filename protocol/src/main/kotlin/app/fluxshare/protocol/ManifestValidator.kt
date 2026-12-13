@@ -18,6 +18,18 @@ object ManifestValidator {
     /** Characters Windows forbids in file names. Rejected for cross-platform safety. */
     private val WINDOWS_FORBIDDEN_CHARS = charArrayOf('<', '>', ':', '"', '|', '?', '*')
 
+    /**
+     * Bidirectional control characters that can reorder the text of a name:
+     * embeddings and overrides (U+202A..U+202E) and isolates (U+2066..U+2069).
+     *
+     * `photo\u202Egnp.exe` displays as `photoexe.png`, so a receiver must not
+     * accept such a name. The joiners U+200C and U+200D and the marks U+200E
+     * and U+200F stay allowed: Arabic and Persian text needs them, and alone
+     * they cannot reorder a whole name.
+     */
+    private fun isBidiControl(codePoint: Int): Boolean =
+        codePoint in 0x202A..0x202E || codePoint in 0x2066..0x2069
+
     /** Windows device names that cannot be used as regular file names. */
     private val WINDOWS_RESERVED_NAMES: Set<String> = buildSet {
         add("CON")
@@ -114,6 +126,11 @@ object ManifestValidator {
         }
         if (name.any { it.isISOControl() }) {
             throw FluxShareError.ProtocolViolation("$field name contains control characters.")
+        }
+        if (name.any { isBidiControl(it.code) }) {
+            throw FluxShareError.ProtocolViolation(
+                "$field name contains bidirectional control characters.",
+            )
         }
         if (name.contains('/') || name.contains('\\')) {
             throw FluxShareError.ProtocolViolation("$field name must not contain path separators.")

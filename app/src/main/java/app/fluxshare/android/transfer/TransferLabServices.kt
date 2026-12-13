@@ -16,6 +16,7 @@ import app.fluxshare.security.InMemoryPeerTrustStore
 import app.fluxshare.security.PairingCode
 import app.fluxshare.security.PairingReason
 import app.fluxshare.security.Pkcs12IdentityStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,11 +26,17 @@ import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.UUID
 
-/** One pairing prompt waiting for the user, shown by whichever lab screen is open. */
+/**
+ * One pairing prompt waiting for the user, shown by whichever lab screen is open.
+ *
+ * [requestId] identifies this one asking. A late answer from a dialog that the
+ * screen already replaced carries the old id and cannot answer a newer prompt.
+ */
 data class PairingPrompt(
     val deviceId: DeviceId,
     val code: PairingCode,
     val reason: PairingReason,
+    val requestId: Long,
 )
 
 /**
@@ -46,27 +53,44 @@ class PairingGate {
 
     private val lock = Any()
     private var pending: CompletableDeferred<Boolean>? = null
+    private var pendingRequestId: Long = 0L
+    private var lastRequestId: Long = 0L
 
     suspend fun ask(deviceId: DeviceId, code: PairingCode, reason: PairingReason): Boolean {
         val answer = CompletableDeferred<Boolean>()
+        var requestId = 0L
         synchronized(lock) {
             if (pending != null) return false
+            requestId = ++lastRequestId
             pending = answer
-            prompt = PairingPrompt(deviceId, code, reason)
+            pendingRequestId = requestId
+            prompt = PairingPrompt(deviceId, code, reason, requestId)
         }
         return try {
             answer.await()
         } finally {
             synchronized(lock) {
-                pending = null
-                prompt = null
+                // Only clear this request's state: a stale answer must never
+                // release the prompt of a newer request.
+                if (pendingRequestId == requestId) {
+                    pending = null
+                    pendingRequestId = 0L
+                    prompt = null
+                }
             }
         }
     }
 
-    /** Answers the pending prompt; "do not match" is a decline. */
-    fun answer(matches: Boolean) {
-        val answer = synchronized(lock) { pending } ?: return
+    /**
+     * Answers prompt [requestId]; "do not match" is a decline.
+     *
+     * An answer with no matching pending request does nothing, so a dialog that
+     * outlived its prompt cannot answer a later one.
+     */
+    fun answer(requestId: Long, matches: Boolean) {
+        val answer = synchronized(lock) {
+            if (pending != null && pendingRequestId == requestId) pending else null
+        } ?: return
         answer.complete(matches)
     }
 }
@@ -115,6 +139,10 @@ class TransferLabServices private constructor(
                     val created = create(appContext)
                     instance = created
                     FluxShareResult.Success(created)
+                } catch (e: CancellationException) {
+                    // Cancelling the caller is not a load failure: rethrow it so
+                    // the coroutine really stops.
+                    throw e
                 } catch (e: Exception) {
                     FluxShareResult.Failure(FluxShareError.SecurityFailure)
                 }

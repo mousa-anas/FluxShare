@@ -61,6 +61,15 @@ internal class TlsChannel(
 
     val cipherSuite: String get() = engine.session.cipherSuite
 
+    /**
+     * Opaque TLS session id of the negotiated connection.
+     *
+     * A resumed TLS 1.2 handshake reuses the id of the session it resumed, so a
+     * test can tell a resumed connection from a full one. TLS 1.3 keeps it
+     * empty. Exposed for that observation only; no code makes decisions on it.
+     */
+    val sessionId: ByteArray get() = engine.session.id
+
     val isOpen: Boolean get() = !closed.get() && session.isOpen
 
     /**

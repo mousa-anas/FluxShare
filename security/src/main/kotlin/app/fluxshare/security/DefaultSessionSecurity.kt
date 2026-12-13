@@ -480,10 +480,12 @@ class DefaultSessionSecurity(
         /**
          * Builds the SSL context for one identity.
          *
-         * Session resumption is disabled so every session performs a full
-         * handshake and therefore a fresh trust decision; there is no
-         * certificate authority here, so a resumable session would be the only
-         * path that skips the pin check.
+         * Session resumption is **not** guaranteed disabled: in JSSE a
+         * `sessionCacheSize` of 0 means an unlimited cache, not an empty one,
+         * so a TLS 1.2 session can still be resumed. That is harmless, because
+         * identity authentication runs after every handshake: the peer
+         * certificate is compared with the pin on each connection, resumed or
+         * not, and the pairing exchange runs on it too.
          */
         fun createSslContext(identity: DeviceIdentity): SSLContext {
             val context = SSLContext.getInstance("TLS")

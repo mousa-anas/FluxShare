@@ -126,10 +126,20 @@ internal fun frameName(frame: FluxFrame): String = frame::class.simpleName ?: "f
 /**
  * Fits free-form text into a protocol text field: control characters are
  * removed and the value is cut at a UTF-8 byte budget.
+ *
+ * Bidirectional embeddings, overrides and isolates (U+202A..U+202E,
+ * U+2066..U+2069) are removed too: a display name or an error detail that
+ * contains them can show other text than it carries. The joiners U+200C and
+ * U+200D and the marks U+200E and U+200F stay, because Arabic and Persian text
+ * needs them.
  */
 internal fun String?.toWireText(maxBytes: Int = ProtocolLimits.MAX_TEXT_BYTES): String? {
     if (this == null) return null
-    val clean = filterNot { it.isISOControl() }.trim()
+    val clean = filterNot { character ->
+        character.isISOControl() ||
+            character.code in 0x202A..0x202E ||
+            character.code in 0x2066..0x2069
+    }.trim()
     if (clean.isEmpty()) return null
 
     val builder = StringBuilder()

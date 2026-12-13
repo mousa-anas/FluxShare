@@ -41,6 +41,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -992,10 +993,16 @@ fun TransferLabScreen(onClose: () -> Unit) {
     }
 
     services?.pairing?.prompt?.let { prompt ->
-        PairingDialog(
-            prompt = prompt,
-            onAnswer = { matches -> services?.pairing?.answer(matches) },
-        )
+        // Keyed by request id, so a new prompt gets a fresh dialog and no state
+        // from the prompt it replaced.
+        key(prompt.requestId) {
+            PairingDialog(
+                prompt = prompt,
+                onAnswer = { matches ->
+                    services?.pairing?.answer(prompt.requestId, matches)
+                },
+            )
+        }
     }
 }
 

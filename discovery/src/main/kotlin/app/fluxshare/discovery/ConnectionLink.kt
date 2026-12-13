@@ -245,14 +245,23 @@ data class ConnectionLink(
             append('&').append(PARAM_HOSTS).append('=').append(hosts.joinToString(","))
         }
 
-        /** Drops ISO control characters, keeping code points whole. */
+        /**
+         * Drops ISO control characters and bidirectional control characters,
+         * keeping code points whole.
+         *
+         * A name with U+202E can display as a different name, so it is removed
+         * instead of rejecting the whole link. The joiners U+200C and U+200D
+         * and the marks U+200E and U+200F stay: Arabic text needs them.
+         */
         internal fun stripControlCharacters(raw: String): String {
             val cleaned = StringBuilder(raw.length)
             var index = 0
             while (index < raw.length) {
                 val codePoint = raw.codePointAt(index)
                 index += Character.charCount(codePoint)
-                if (!Character.isISOControl(codePoint)) cleaned.appendCodePoint(codePoint)
+                if (Character.isISOControl(codePoint)) continue
+                if (codePoint in 0x202A..0x202E || codePoint in 0x2066..0x2069) continue
+                cleaned.appendCodePoint(codePoint)
             }
             return cleaned.toString()
         }

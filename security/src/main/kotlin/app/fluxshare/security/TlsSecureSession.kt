@@ -27,6 +27,12 @@ internal class TlsSecureSession(
     /** Cipher suite actually negotiated; tests assert that it is AEAD. */
     internal val negotiatedCipherSuite: String get() = channel.cipherSuite
 
+    /**
+     * Session id of the negotiated TLS session; see [TlsChannel.sessionId].
+     * Exposed so a test can report whether a connection was resumed.
+     */
+    internal val sessionId: ByteArray get() = channel.sessionId
+
     /** Size of the reusable ciphertext buffer; exists for the write-path test. */
     internal val netOutCapacityBytes: Int get() = channel.netOutCapacityBytes
 

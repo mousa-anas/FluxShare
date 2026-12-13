@@ -67,8 +67,11 @@ Keystore implementation will implement the same interface.
 - No hostname or CA validation: there is no PKI. The trust manager accepts any
   certificate *during* the handshake so it can complete, and the real decision
   is made afterwards, before any application byte is read or written.
-- Session resumption is disabled, so every session performs a full handshake and
-  therefore a fresh trust decision.
+- Session resumption is **not** guaranteed disabled. `sessionCacheSize = 0`
+  means an *unlimited* session cache in JSSE, not an empty one, so a TLS 1.2
+  session can be resumed. This is safe because identity authentication runs
+  after every handshake: the peer certificate is compared with the pin on every
+  connection, resumed or not, and the pairing exchange still runs.
 
 ### Trust decision (after handshake, before data)
 
@@ -164,8 +167,9 @@ authenticated `HELLO` — a security failure (including a declined pairing or a
 rotated certificate), a TLS handshake or handshake-read timeout, a malformed
 frame before `HELLO`, a disconnect or a mismatched `HELLO` id — are closed and
 dropped, and the next connection is accepted. `maxDroppedConnections` (default
-20) bounds the budget; above it the flow ends with the last failure, and
-`onConnectionDropped` observes each dropped connection's error (never secrets).
+20) bounds the budget for rate limiting only; above it the receiver keeps
+listening after a 250 ms back-off, and `onConnectionDropped` observes each
+dropped connection's error (never secrets).
 Connections are handled sequentially, so a slow unauthenticated peer can occupy
 the receiver for up to the handshake timeout: a slowloris that the transport
 cannot prevent, only bound. Failures after a valid authenticated `HELLO` end the
