@@ -85,6 +85,35 @@ Prompts for a new device are rate limited (`PairingPromptLimiter`, default three
 per minute, configurable) and only one may be pending at a time, so a rogue
 device cannot flood or queue dialogs. See the pairing exchange below.
 
+### Trust store persistence
+
+`InMemoryPeerTrustStore` is for tests. `FilePeerTrustStore(path)` keeps pins in
+one binary file:
+
+```
+magic "FXTS" | version (1 byte, 1) | entry count (u32) |
+per entry: device id (`writeUTF`) | fingerprint hex (`writeUTF`)
+```
+
+- The file is loaded lazily on first use and guarded by a `Mutex`. Reads check
+the magic, version, entry count and trailing bytes, and parse each fingerprint
+with `CertificateFingerprint.parse`, so an invalid entry is treated as corrupt.
+- Every `trust()` / `revoke()` rewrites the whole file atomically: a temporary
+file in the same directory, `flush` and `fsync`, then
+`Files.move(ATOMIC_MOVE, REPLACE_EXISTING)` with a non-atomic fallback. A failed
+write leaves the previous file intact, rolls the in-memory map back and rethrows.
+- Caps: at most 10,000 entries and 4 MiB. A file that is larger, truncated, has a
+wrong magic or version, or holds an invalid entry is treated as corrupt: it is
+moved to `<name>.corrupt` (replacing an older one), the store starts empty and
+no exception is thrown. The next connection simply crosses a pairing prompt,
+which is safe.
+- On Android the file is `trusted-peers.bin` in the app-private `context.filesDir`
+(`TransferLabServices`). It is never written to shared storage, and fingerprints
+or device ids are never logged.
+- Tamper protection with a Keystore key is planned for M5b. Until then the file
+relies on app-private storage and owner-only (`rw-------`) permissions where the
+file system supports them.
+
 ### Pairing exchange (commit-reveal SAS)
 
 Every session runs this fixed-size exchange inside `establish`, over the TLS
@@ -200,7 +229,8 @@ aborts immediately, leaking the socket — so `establish`, `TlsChannel.close`,
 - TLS 1.2 has no encrypted handshake; certificates and `DeviceId` are visible to
   a passive attacker (the fingerprints are public anyway). TLS 1.3 is preferred
   whenever both peers support it.
-- Pins live in memory for now; a restart of the JVM process forgets paired peers.
+- Pins are persisted by `FilePeerTrustStore` in app-private storage, but the
+  file is not tamper-protected by a Keystore key yet; that is planned for M5b.
 - The JVM identity file is protected by a password the caller supplies and by
   file permissions, not by hardware.
 - A blocked transport *write* cannot be cancelled by coroutine cancellation; the
@@ -240,4 +270,9 @@ decision, the prompt timeout and cancellation, prompt flooding), pairing links,
 confidentiality and integrity of the byte stream (recorded wire bytes, one
 flipped ciphertext byte), multi-MiB and mixed-size transfers, concurrent
 read/write, close-unblocks-read, a real `FluxFrameStream` round trip and a
-loopback `TcpTransport` pairing session.
+loopback `TcpTransport` pairing session. `FilePeerTrustStoreTest` covers the
+persistent store: round trip across instances, revoke, Arabic and
+128-character ids, corrupt/truncated/unknown-version files, the size and entry
+caps, failed writes, 50 concurrent trusts, and pairing that persists across
+`DefaultSessionSecurity` instances including `PeerIdentityChanged` after a
+stored fingerprint changes on disk.

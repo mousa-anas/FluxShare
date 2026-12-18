@@ -64,6 +64,7 @@ The `:security` module wraps a raw `TransportSession` in JDK TLS (`SSLEngine`) w
 - Every frame write is bounded by `dataIdleTimeoutMillis`: the sender's `HELLO`, `MANIFEST`, `DATA` and `FILE_DIGEST`, and the receiver's `MANIFEST_RESPONSE`, `TRANSFER_COMPLETE` and `ERROR`. A peer that stops reading therefore closes the session and fails with `PeerUnavailable` instead of stalling the transfer. Error frames are only ever sent through an authenticated `SecureSession`, never through the raw pre-authentication session.
 
 - The app sets `android:allowBackup="false"`, so the device identity and its certificate are never copied into a cloud or transfer backup. Keystore work (M5) replaces this policy with a key that cannot be exported at all.
+- Pins persist: `FilePeerTrustStore` keeps trusted devices in a binary file, `trusted-peers.bin` in the app-private `context.filesDir` on Android (a `java.nio.file.Path` chosen by the caller on the JVM). Every trust or revoke rewrites the whole file atomically, and a failed write leaves the old file and the in-memory state unchanged. A corrupt, truncated or unknown-version file (or one over 4 MiB or 10,000 entries) is moved to `<name>.corrupt` and the store starts empty, so the peer simply pairs again. The file never goes to shared storage or logs. Tamper protection with a Keystore key is planned for M5b.
 
 The pairing code cannot be precomputed from the public fingerprints: an attacker would have to fix a nonce before seeing the victim's, and the peer's fresh nonce is what the code depends on. It still relies on the user comparing ten digits, so a pairing link (QR) scanned from the other device is the stronger path. Pairing prompts for a new device are rate limited and only one may be pending at a time.
 
@@ -123,7 +124,7 @@ A dev-only screen in `:app` that sends a real file from one phone to another ove
 
 - No discovery: the sender types the IP address, the port and the receiver's Device ID by hand.
 - No Android Keystore identity. The lab identity is a PKCS#12 file in `context.filesDir` whose random password sits in `SharedPreferences` — **DEV ONLY**; the real Keystore-backed identity is milestone M5.
-- Trust is in memory (`InMemoryPeerTrustStore`): pairing is forgotten when the app process dies and must be repeated after a restart.
+- Trusted peers persist in `trusted-peers.bin` in the app's private `context.filesDir` (`FilePeerTrustStore`), so pairing survives an app restart. The Transfer Lab shows a **Trusted devices** list with a **Forget** button. The file is not tamper-protected by a Keystore key yet; that is planned for M5b.
 - Foreground only: there is no foreground service in this phase, so leaving the app can kill the transfer.
 - Nothing here is verified on Android below API 26-28 or above the phones actually used below. The Android side of this phase is UNVERIFIED until CI builds it and it runs on two phones.
 - The screen does not survive rotation: rotating cancels the transfer (the receiver still aborts its sink).

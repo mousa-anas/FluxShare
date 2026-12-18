@@ -12,9 +12,10 @@ import app.fluxshare.core.FluxShareResult
 import app.fluxshare.core.PeerDevice
 import app.fluxshare.security.DefaultSessionSecurity
 import app.fluxshare.security.DeviceIdentity
-import app.fluxshare.security.InMemoryPeerTrustStore
+import app.fluxshare.security.FilePeerTrustStore
 import app.fluxshare.security.PairingCode
 import app.fluxshare.security.PairingReason
+import app.fluxshare.security.PeerTrustStore
 import app.fluxshare.security.Pkcs12IdentityStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -102,12 +103,13 @@ class PairingGate {
  * **DEV ONLY.** The identity is a PKCS#12 file in `context.filesDir` protected by
  * a random password kept in `SharedPreferences`. That is not the production
  * identity: milestone M5 wraps the key in the Android Keystore. The trust store
- * is the in-memory [InMemoryPeerTrustStore], so pairing is forgotten when the
- * process dies and has to be repeated after an app restart.
+ * is a [FilePeerTrustStore] over `trusted-peers.bin` in `context.filesDir`
+ * (app-private storage), so pairing survives an app restart. Tamper protection
+ * with a Keystore key is planned for M5b.
  */
 class TransferLabServices private constructor(
     val identity: DeviceIdentity,
-    val trustStore: InMemoryPeerTrustStore,
+    val trustStore: PeerTrustStore,
     val security: DefaultSessionSecurity,
     val pairing: PairingGate,
 ) {
@@ -123,6 +125,7 @@ class TransferLabServices private constructor(
         private const val KEY_IDENTITY_PASSWORD = "identity_password"
         private const val KEY_DEVICE_ID = "device_id"
         private const val IDENTITY_FILE = "transfer-lab-identity.p12"
+        private const val TRUST_FILE = "trusted-peers.bin"
 
         private val loadLock = Mutex()
 
@@ -171,7 +174,7 @@ class TransferLabServices private constructor(
                 is FluxShareResult.Success -> loaded.value
                 is FluxShareResult.Failure -> throw loaded.error
             }
-            val trustStore = InMemoryPeerTrustStore()
+            val trustStore = FilePeerTrustStore(File(context.filesDir, TRUST_FILE).toPath())
             val pairing = PairingGate()
             val security = DefaultSessionSecurity(
                 identity = identity,

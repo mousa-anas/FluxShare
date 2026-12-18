@@ -77,6 +77,7 @@ import app.fluxshare.core.FluxShareResult
 import app.fluxshare.core.PeerDevice
 import app.fluxshare.core.TransferId
 import app.fluxshare.discovery.ConnectionLink
+import app.fluxshare.security.CertificateFingerprint
 import app.fluxshare.storage.TransferFile
 import app.fluxshare.storage.android.SafSourceProvider
 import app.fluxshare.storage.android.SafStorageProvider
@@ -240,7 +241,10 @@ fun TransferLabScreen(onClose: () -> Unit) {
                     "Certificate fingerprint: " +
                         shortFingerprint(loaded.value.identity.fingerprint.hex),
                 )
-                append("Trust store is in memory: pairing repeats after an app restart.")
+                append(
+                    "Trust store: trusted-peers.bin in app-private storage; " +
+                        "pairing survives an app restart.",
+                )
             }
 
             is FluxShareResult.Failure -> append(
@@ -749,6 +753,75 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 "Certificate fingerprint: " +
                     shortFingerprint(ready.identity.fingerprint.hex),
             )
+        }
+
+        // ------------------------------------------------------ trusted devices
+        Text(text = "Trusted devices", style = MaterialTheme.typography.titleSmall)
+        if (ready == null) {
+            Text("Loading...", style = MaterialTheme.typography.bodySmall)
+        } else {
+            var trustedPeers by remember {
+                mutableStateOf<Map<DeviceId, CertificateFingerprint>?>(null)
+            }
+            var trustedRefresh by remember { mutableStateOf(0) }
+            val promptId = ready.pairing.prompt?.requestId
+            LaunchedEffect(ready, promptId, trustedRefresh) {
+                // A new pin is stored just after the pairing prompt closes, so
+                // give that exchange a moment before reading the file again.
+                if (promptId == null) delay(200)
+                trustedPeers = runCatching { ready.trustStore.trustedPeers() }.getOrNull()
+            }
+            val peers = trustedPeers
+            if (peers == null) {
+                Text(
+                    text = "Loading trusted devices...",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else if (peers.isEmpty()) {
+                Text(
+                    text = "No trusted devices yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                peers.forEach { (deviceId, fingerprint) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            LtrText(
+                                text = deviceId.value,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            LtrText(
+                                text = fingerprint.hex.take(8),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    val forgotten = runCatching {
+                                        ready.trustStore.revoke(deviceId)
+                                    }.getOrDefault(false)
+                                    append(
+                                        if (forgotten) {
+                                            "Forgot a trusted device."
+                                        } else {
+                                            "Could not forget the trusted device."
+                                        },
+                                    )
+                                    trustedRefresh++
+                                }
+                            },
+                        ) {
+                            Text("Forget")
+                        }
+                    }
+                }
+            }
         }
 
         // --------------------------------------------------------- permission
