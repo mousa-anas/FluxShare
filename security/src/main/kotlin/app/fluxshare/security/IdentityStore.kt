@@ -16,6 +16,9 @@ interface IdentityStore {
      *
      * @return [FluxShareResult.Failure] with [app.fluxshare.core.FluxShareError.StorageUnavailable]
      * when the identity cannot be read or written.
+     * @throws RuntimeException a platform store may instead throw its own
+     * exception, with a short message, when it must not hide the failure behind
+     * a generic result (the Android Keystore store does).
      */
     suspend fun loadOrCreate(): FluxShareResult<DeviceIdentity>
 }

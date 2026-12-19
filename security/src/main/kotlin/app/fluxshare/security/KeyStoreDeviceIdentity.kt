@@ -9,17 +9,23 @@ import javax.net.ssl.X509ExtendedKeyManager
 /**
  * A [DeviceIdentity] backed by a [KeyStore] that holds the private key.
  *
- * The key is only reachable through the returned key manager; the identity has
- * no method that exports it.
+ * Public so a platform module can wrap its own store: on Android the same class
+ * wraps the `AndroidKeyStore` with the platform alias, and the key is only ever
+ * used through [keyManager]. Nothing here exports key material.
+ *
+ * @param keyPassword password of the entry, or `null` for a store whose entries
+ * need none, such as the Android Keystore.
+ * @param alias alias of the single private key entry.
  */
-internal class KeyStoreDeviceIdentity(
+class KeyStoreDeviceIdentity(
     override val deviceId: DeviceId,
     private val keyStore: KeyStore,
-    private val keyPassword: CharArray,
+    private val keyPassword: CharArray?,
+    private val alias: String = Identities.KEY_ALIAS,
 ) : DeviceIdentity {
 
     override val certificate: X509Certificate by lazy {
-        Identities.certificateOf(keyStore, keyPassword)
+        Identities.certificateOf(keyStore, keyPassword, alias)
     }
 
     override val fingerprint: CertificateFingerprint by lazy {
@@ -34,7 +40,7 @@ internal class KeyStoreDeviceIdentity(
         // Both TLS roles have exactly one identity, so never let the default
         // algorithm pick an unrelated alias (it can when a peer sends an empty
         // certificate-authority list).
-        SingleAliasKeyManager(delegate, Identities.KEY_ALIAS)
+        SingleAliasKeyManager(delegate, alias)
     }
 
     override fun keyManager(): X509ExtendedKeyManager = keyManager

@@ -85,6 +85,9 @@ import javax.net.ssl.X509ExtendedTrustManager
  * engine supports. Tests use it to pin TLS 1.2 or TLS 1.3.
  * @param nonceSource source of the 32-byte pairing nonces. Injectable so tests
  * can make the SAS deterministic; production uses [SecureRandom].
+ * @param log diagnostics sink for the handshake start and finish lines, which
+ * carry the negotiated TLS protocol version and cipher suite. Defaults to
+ * [SecurityLog.NONE]; a logging failure never affects the handshake.
  */
 class DefaultSessionSecurity(
     private val identity: DeviceIdentity,
@@ -97,6 +100,7 @@ class DefaultSessionSecurity(
     private val pairingTimeoutMillis: Long = DEFAULT_PAIRING_TIMEOUT_MILLIS,
     internal val protocols: List<String> = TlsPolicy.PROTOCOLS,
     internal val nonceSource: () -> ByteArray = { randomNonce() },
+    private val log: SecurityLog = SecurityLog.NONE,
 ) : SessionSecurity {
 
     init {
@@ -134,12 +138,23 @@ class DefaultSessionSecurity(
             if (!configure(engine, clientMode)) {
                 // No protocol or suite survived the intersection: never fall
                 // back to the engine defaults, which would be weaker.
+                emitLog("TLS handshake skipped: no allowed protocol or cipher suite is supported by this device.")
                 closeQuietly(session)
                 return FluxShareResult.Failure(FluxShareError.SecurityFailure)
             }
+            val parameters = engine.sslParameters
+            emitLog(
+                "TLS handshake start (${if (clientMode) "client" else "server"}): " +
+                    "protocols=${parameters.protocols.joinToString(",")} " +
+                    "cipherSuites=${parameters.cipherSuites.size} offered",
+            )
             val channel = TlsChannel(session, engine, ioDispatcher)
 
             val certificate = handshakeWithTimeout(session, channel)
+            emitLog(
+                "TLS handshake done: protocol=${channel.protocol} " +
+                    "cipherSuite=${channel.cipherSuite} peerCertificate=${certificate.sigAlgName}",
+            )
             val peer = authenticate(certificate, expectedRemoteDeviceId)
             confirmPeer(session, channel, clientMode, peer)
 
@@ -156,12 +171,19 @@ class DefaultSessionSecurity(
             }
             throw e
         } catch (e: FluxShareError) {
+            emitLog("TLS session failed: ${e.message}")
             closeQuietly(session)
             FluxShareResult.Failure(e)
         } catch (e: Exception) {
+            emitLog("TLS session failed: ${e.javaClass.simpleName}")
             closeQuietly(session)
             FluxShareResult.Failure(FluxShareError.SecurityFailure)
         }
+    }
+
+    /** Writes one diagnostics line; never lets a logging failure escape. */
+    private fun emitLog(text: String) {
+        runCatching { log.line(text) }
     }
 
     /** Closes [session] even when the calling coroutine is already cancelled. */
