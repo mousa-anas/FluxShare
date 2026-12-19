@@ -72,6 +72,8 @@ dependencies {
     implementation(project(":transfer"))
     // SAF storage for the dev-only Storage Lab screen (M4b).
     implementation(project(":storage-android"))
+    // Android Keystore identity for the dev-only Transfer Lab (M5b).
+    implementation(project(":security-android"))
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

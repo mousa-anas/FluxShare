@@ -78,6 +78,7 @@ import app.fluxshare.core.PeerDevice
 import app.fluxshare.core.TransferId
 import app.fluxshare.discovery.ConnectionLink
 import app.fluxshare.security.CertificateFingerprint
+import app.fluxshare.security.android.AndroidKeystoreIdentityStore
 import app.fluxshare.storage.TransferFile
 import app.fluxshare.storage.android.SafSourceProvider
 import app.fluxshare.storage.android.SafStorageProvider
@@ -148,8 +149,8 @@ private const val LOCAL_NETWORK_PERMISSION_SDK = 37
 /**
  * DEV TOOL. Sends a real file between two phones with the production transfer
  * stack: TLS with pinned identities, the pairing code, the frame protocol, the
- * transfer engine and SAF document-provider storage. No discovery, no foreground
- * service, no Android Keystore identity yet.
+ * transfer engine and SAF document-provider storage. The identity is an EC
+ * P-256 key in the Android Keystore. No discovery and no foreground service yet.
  *
  * Long work runs in this screen's coroutine scope on a worker dispatcher, so
  * frame parsing, hashing and progress handling never block the UI thread. The
@@ -236,10 +237,27 @@ fun TransferLabScreen(onClose: () -> Unit) {
             is FluxShareResult.Success -> {
                 services = loaded.value
                 append("This phone: ${loaded.value.localDevice.displayName}")
+                append(
+                    "Identity: Android Keystore (${AndroidKeystoreIdentityStore.DEFAULT_ALIAS}), " +
+                        if (loaded.value.identityCreated) {
+                            "newly created. Pairing starts from scratch."
+                        } else {
+                            "reused from the Keystore."
+                        },
+                )
+                if (loaded.value.identityMigrated) {
+                    append(
+                        "First Keystore run: removed the old PKCS#12 identity, its password " +
+                            "and trusted-peers.bin; peers must pair again once.",
+                    )
+                }
                 append("Device ID: ${loaded.value.identity.deviceId.value}")
                 append(
                     "Certificate fingerprint: " +
                         shortFingerprint(loaded.value.identity.fingerprint.hex),
+                )
+                append(
+                    "This Device ID and fingerprint change only on reinstall or clear data.",
                 )
                 append(
                     "Trust store: trusted-peers.bin in app-private storage; " +
@@ -248,7 +266,8 @@ fun TransferLabScreen(onClose: () -> Unit) {
             }
 
             is FluxShareResult.Failure -> append(
-                "Could not load the lab identity: ${tDescribe(loaded.error)}",
+                "Could not load the lab identity: " +
+                    (TransferLabServices.lastLoadError ?: tDescribe(loaded.error)),
             )
         }
     }
@@ -744,14 +763,34 @@ fun TransferLabScreen(onClose: () -> Unit) {
         // ------------------------------------------------------------- device
         Text(text = "This phone", style = MaterialTheme.typography.titleSmall)
         val ready = services
+        // While this screen is open its log, and the run's log file, receive the
+        // TLS handshake lines: protocol version and cipher suite.
+        DisposableEffect(ready) {
+            ready?.setLogSink { line -> append(line) }
+            onDispose { ready?.setLogSink(null) }
+        }
         if (ready == null) {
-            Text("Loading the dev identity...")
+            val identityError = TransferLabServices.lastLoadError
+            if (identityError == null) {
+                Text("Loading the dev identity...")
+            } else {
+                Text(
+                    text = "Android Keystore identity failed: $identityError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         } else {
             Text("Name: ${ready.localDevice.displayName}")
             LtrText("Device ID: ${ready.identity.deviceId.value}")
             LtrText(
                 "Certificate fingerprint: " +
                     shortFingerprint(ready.identity.fingerprint.hex),
+            )
+            Text(
+                text = "Identity: EC P-256 key in the Android Keystore. These values " +
+                    "change only on reinstall or clear data.",
+                style = MaterialTheme.typography.bodySmall,
             )
         }
 

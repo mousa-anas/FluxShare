@@ -1,0 +1,3 @@
+<!-- The identity lives in the Android Keystore, which needs no permission and no
+     component. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

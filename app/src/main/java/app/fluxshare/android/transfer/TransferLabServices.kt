@@ -16,7 +16,9 @@ import app.fluxshare.security.FilePeerTrustStore
 import app.fluxshare.security.PairingCode
 import app.fluxshare.security.PairingReason
 import app.fluxshare.security.PeerTrustStore
-import app.fluxshare.security.Pkcs12IdentityStore
+import app.fluxshare.security.SecurityLog
+import app.fluxshare.security.android.AndroidKeystoreIdentityStore
+import app.fluxshare.security.android.KeystoreIdentityException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
@@ -24,8 +26,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * One pairing prompt waiting for the user, shown by whichever lab screen is open.
@@ -100,18 +102,21 @@ class PairingGate {
  * App-process-wide singletons for the Transfer Lab, so pairing happens once per
  * process and a second screen does not create a second identity.
  *
- * **DEV ONLY.** The identity is a PKCS#12 file in `context.filesDir` protected by
- * a random password kept in `SharedPreferences`. That is not the production
- * identity: milestone M5 wraps the key in the Android Keystore. The trust store
- * is a [FilePeerTrustStore] over `trusted-peers.bin` in `context.filesDir`
- * (app-private storage), so pairing survives an app restart. Tamper protection
- * with a Keystore key is planned for M5b.
+ * **DEV ONLY.** The identity is an EC P-256 key in the Android Keystore
+ * ([AndroidKeystoreIdentityStore]); the private key never leaves it and TLS uses
+ * it through the key manager. The Device ID and fingerprint change only on
+ * reinstall, clear data or factory reset. The trust store is a
+ * [FilePeerTrustStore] over `trusted-peers.bin` in `context.filesDir`
+ * (app-private storage), so pairing survives an app restart.
  */
 class TransferLabServices private constructor(
     val identity: DeviceIdentity,
     val trustStore: PeerTrustStore,
-    val security: DefaultSessionSecurity,
     val pairing: PairingGate,
+    /** True when this load generated the Keystore identity instead of reusing it. */
+    val identityCreated: Boolean,
+    /** True on the first run that replaced the old PKCS#12 identity. */
+    val identityMigrated: Boolean,
 ) {
     /** This phone as announced in `HELLO`; the display name is [Build.MODEL]. */
     val localDevice: PeerDevice = PeerDevice(
@@ -120,10 +125,36 @@ class TransferLabServices private constructor(
         platform = DevicePlatform.ANDROID,
     )
 
+    /** Screen log sink; the identity exists before the first screen does. */
+    private val logSink = AtomicReference<((String) -> Unit)?>(null)
+
+    /**
+     * TLS layer with a diagnostics sink.
+     *
+     * The sink forwards to whoever owns the screen log, so the handshake lines
+     * (protocol version and cipher suite) land in the run's `.log.txt` file.
+     */
+    val security: DefaultSessionSecurity = DefaultSessionSecurity(
+        identity = identity,
+        trustStore = trustStore,
+        confirmPairing = { deviceId, code, reason -> pairing.ask(deviceId, code, reason) },
+        log = SecurityLog { line -> logSink.get()?.invoke(line) },
+    )
+
+    /** Attaches (or detaches, with `null`) the screen log that receives TLS lines. */
+    fun setLogSink(sink: ((String) -> Unit)?) {
+        logSink.set(sink)
+    }
+
     companion object {
         private const val PREFERENCES = "fluxshare_transfer_lab"
-        private const val KEY_IDENTITY_PASSWORD = "identity_password"
-        private const val KEY_DEVICE_ID = "device_id"
+
+        /** Names of the old PKCS#12 identity scheme; removed on the first run. */
+        private const val KEY_LEGACY_IDENTITY_PASSWORD = "identity_password"
+        private const val KEY_LEGACY_DEVICE_ID = "device_id"
+
+        /** Set once the Keystore identity exists, so the cleanup runs only once. */
+        private const val KEY_KEYSTORE_IDENTITY = "keystore_identity"
         private const val IDENTITY_FILE = "transfer-lab-identity.p12"
         private const val TRUST_FILE = "trusted-peers.bin"
 
@@ -131,6 +162,16 @@ class TransferLabServices private constructor(
 
         @Volatile
         private var instance: TransferLabServices? = null
+
+        /**
+         * Short reason the last [get] failed, or `null`.
+         *
+         * The screen shows it so a broken Keystore is visible as an error instead
+         * of a generic "security failure".
+         */
+        @Volatile
+        var lastLoadError: String? = null
+            private set
 
         /** Loads (and on first use creates) the process-wide lab singletons. */
         suspend fun get(context: Context): FluxShareResult<TransferLabServices> {
@@ -141,58 +182,57 @@ class TransferLabServices private constructor(
                 try {
                     val created = create(appContext)
                     instance = created
+                    lastLoadError = null
                     FluxShareResult.Success(created)
                 } catch (e: CancellationException) {
                     // Cancelling the caller is not a load failure: rethrow it so
                     // the coroutine really stops.
                     throw e
+                } catch (e: KeystoreIdentityException) {
+                    // No software fallback: the caller must see the Keystore
+                    // failure, and the screen shows this message.
+                    lastLoadError = e.message ?: "The Android Keystore identity is not available."
+                    FluxShareResult.Failure(FluxShareError.SecurityFailure)
                 } catch (e: Exception) {
+                    lastLoadError = "${e.javaClass.simpleName}: ${e.message}"
                     FluxShareResult.Failure(FluxShareError.SecurityFailure)
                 }
             }
         }
 
         private suspend fun create(context: Context): TransferLabServices {
-            // DEV ONLY: file + password in SharedPreferences, not the Keystore.
             val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-            val password = preferences.getString(KEY_IDENTITY_PASSWORD, null)
-                ?: randomPassword().also { generated ->
-                    preferences.edit().putString(KEY_IDENTITY_PASSWORD, generated).apply()
-                }
-            // The PKCS#12 store reads the id back from the certificate once it
-            // exists; this value is only used the first time.
-            val deviceIdText = preferences.getString(KEY_DEVICE_ID, null)
-                ?: DeviceId("android-" + UUID.randomUUID()).value.also { generated ->
-                    preferences.edit().putString(KEY_DEVICE_ID, generated).apply()
-                }
-            val store = Pkcs12IdentityStore(
-                file = File(context.filesDir, IDENTITY_FILE).toPath(),
-                password = password.toCharArray(),
-                deviceId = DeviceId(deviceIdText),
-            )
+            val identityFile = File(context.filesDir, IDENTITY_FILE)
+            val trustFile = File(context.filesDir, TRUST_FILE)
+            // First run with the Keystore identity. The new certificate is a new
+            // identity, so the old PKCS#12 file, its password and every pin go:
+            // peers pair with the new Device ID and fingerprint once.
+            val migrated = !preferences.getBoolean(KEY_KEYSTORE_IDENTITY, false)
+            if (migrated) {
+                runCatching { identityFile.delete() }
+                runCatching { trustFile.delete() }
+                preferences.edit()
+                    .remove(KEY_LEGACY_IDENTITY_PASSWORD)
+                    .remove(KEY_LEGACY_DEVICE_ID)
+                    .apply()
+            }
+            // A fresh Device ID is used only if the Keystore alias is empty; an
+            // existing identity keeps the identifier from its certificate.
+            val store = AndroidKeystoreIdentityStore(deviceId = DeviceId("android-" + UUID.randomUUID()))
             val identity = when (val loaded = store.loadOrCreate()) {
                 is FluxShareResult.Success -> loaded.value
                 is FluxShareResult.Failure -> throw loaded.error
             }
-            val trustStore = FilePeerTrustStore(File(context.filesDir, TRUST_FILE).toPath())
-            val pairing = PairingGate()
-            val security = DefaultSessionSecurity(
-                identity = identity,
-                trustStore = trustStore,
-                confirmPairing = { deviceId, code, reason -> pairing.ask(deviceId, code, reason) },
-            )
-            return TransferLabServices(identity, trustStore, security, pairing)
-        }
-
-        private fun randomPassword(): String {
-            val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
-            val builder = StringBuilder(bytes.size * 2)
-            for (byte in bytes) {
-                val value = byte.toInt() and 0xFF
-                builder.append("0123456789abcdef"[value ushr 4])
-                builder.append("0123456789abcdef"[value and 0x0F])
+            if (migrated) {
+                preferences.edit().putBoolean(KEY_KEYSTORE_IDENTITY, true).apply()
             }
-            return builder.toString()
+            return TransferLabServices(
+                identity = identity,
+                trustStore = FilePeerTrustStore(trustFile.toPath()),
+                pairing = PairingGate(),
+                identityCreated = store.createdOnLastLoad,
+                identityMigrated = migrated,
+            )
         }
     }
 }
