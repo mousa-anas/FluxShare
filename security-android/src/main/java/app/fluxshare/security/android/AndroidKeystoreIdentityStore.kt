@@ -38,10 +38,14 @@ class KeystoreIdentityException(message: String, cause: Throwable? = null) :
  * [IdentityStore] whose private key is generated in, and never leaves, the
  * Android Keystore.
  *
- * The key is an EC P-256 key with `PURPOSE_SIGN` and `DIGEST_SHA256`, not
- * exportable (the default) and not requiring StrongBox, so it works on every
- * device with API 26 or newer. The certificate is the same self-signed
- * `SHA256withECDSA` certificate the JVM store builds ([Identities.createCertificate]),
+ * The key is an EC P-256 key with `PURPOSE_SIGN` and the digests `DIGEST_NONE`
+ * and `DIGEST_SHA256`, not exportable (the default) and not requiring
+ * StrongBox, so it works on every device with API 26 or newer. `DIGEST_NONE` is
+ * allowed because a TLS stack signs a digest it already computed, with
+ * `NONEwithECDSA`. The key cannot leave the Keystore and only this app uses it,
+ * so a raw digest signature breaks no rule that we rely on. The certificate is
+ * the same self-signed `SHA256withECDSA` certificate the JVM store builds
+ * ([Identities.createCertificate]),
  * signed here by the Keystore key through the default provider, not Bouncy
  * Castle.
  *
@@ -143,7 +147,7 @@ class AndroidKeystoreIdentityStore(
         generator.initialize(
             KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(ECGenParameterSpec(CURVE))
-                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256)
                 .setUserAuthenticationRequired(false)
                 .build(),
         )
