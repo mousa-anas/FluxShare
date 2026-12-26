@@ -171,6 +171,11 @@ class DefaultSessionSecurity(
             }
             throw e
         } catch (e: FluxShareError) {
+            if (e is FluxShareError.PeerIdentityChanged) {
+                emitLog(
+                    "Peer identity changed for ${e.deviceId.value}: the pin was kept and the session was refused.",
+                )
+            }
             emitLog("TLS session failed: ${e.message}")
             closeQuietly(session)
             FluxShareResult.Failure(e)
@@ -214,9 +219,9 @@ class DefaultSessionSecurity(
         when {
             pinned == fingerprint -> return AuthenticatedPeer(remoteDeviceId, fingerprint, known = true)
 
-            pinned != null -> throw FluxShareError.PeerIdentityChanged(
-                "Device ${remoteDeviceId.value} presented a different identity certificate.",
-            )
+            // A known device with a new certificate: never a prompt, never a
+            // silent re-pin. The typed error names the device and nothing else.
+            pinned != null -> throw FluxShareError.PeerIdentityChanged(remoteDeviceId)
 
             else -> return AuthenticatedPeer(remoteDeviceId, fingerprint, known = false)
         }

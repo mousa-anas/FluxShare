@@ -20,9 +20,12 @@ sealed class FluxShareError(message: String) : Exception(message) {
      *
      * This is never a prompt: it either means the peer reinstalled FluxShare or
      * that somebody is impersonating it, so the session must fail and the user
-     * has to pair again out of band.
+     * has to pair again out of band. Carries only the [deviceId] of the peer, no
+     * key material or other secret, so the UI can name the device.
      */
-    data class PeerIdentityChanged(val detail: String) : FluxShareError(detail)
+    data class PeerIdentityChanged(val deviceId: DeviceId) : FluxShareError(
+        "Device ${deviceId.value} presented a different identity certificate.",
+    )
 
     data object StorageUnavailable : FluxShareError("The file could not be read or written.")
 
