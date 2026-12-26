@@ -18,7 +18,9 @@ import app.fluxshare.security.PairingReason
 import app.fluxshare.security.PeerTrustStore
 import app.fluxshare.security.SecurityLog
 import app.fluxshare.security.android.AndroidKeystoreIdentityStore
+import app.fluxshare.security.android.AndroidKeystoreIntegrityProtector
 import app.fluxshare.security.android.KeystoreIdentityException
+import app.fluxshare.security.android.KeystoreIntegrityException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
@@ -28,6 +30,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
 
 /**
  * One pairing prompt waiting for the user, shown by whichever lab screen is open.
@@ -107,7 +110,10 @@ class PairingGate {
  * it through the key manager. The Device ID and fingerprint change only on
  * reinstall, clear data or factory reset. The trust store is a
  * [FilePeerTrustStore] over `trusted-peers.bin` in `context.filesDir`
- * (app-private storage), so pairing survives an app restart.
+ * (app-private storage), so pairing survives an app restart. The file carries
+ * an HMAC-SHA256 tag from a key the Android Keystore holds
+ * ([AndroidKeystoreIntegrityProtector]), so a local edit is detected and the
+ * list is moved aside.
  */
 class TransferLabServices private constructor(
     val identity: DeviceIdentity,
@@ -117,6 +123,16 @@ class TransferLabServices private constructor(
     val identityCreated: Boolean,
     /** True on the first run that replaced the old PKCS#12 identity. */
     val identityMigrated: Boolean,
+    /**
+     * Why the trusted-devices list was reset at startup, or `null`.
+     *
+     * The screen shows it so a failed verification reads as "pair again", not
+     * as a silently empty list.
+     */
+    val trustResetReason: String?,
+    /** One line per startup step, in milliseconds, for the screen log. */
+    val startupTimings: List<String>,
+    sslContext: SSLContext,
 ) {
     /** This phone as announced in `HELLO`; the display name is [Build.MODEL]. */
     val localDevice: PeerDevice = PeerDevice(
@@ -138,6 +154,7 @@ class TransferLabServices private constructor(
         identity = identity,
         trustStore = trustStore,
         confirmPairing = { deviceId, code, reason -> pairing.ask(deviceId, code, reason) },
+        sslContext = sslContext,
         log = SecurityLog { line -> logSink.get()?.invoke(line) },
     )
 
@@ -157,6 +174,8 @@ class TransferLabServices private constructor(
         private const val KEY_KEYSTORE_IDENTITY = "keystore_identity"
         private const val IDENTITY_FILE = "transfer-lab-identity.p12"
         private const val TRUST_FILE = "trusted-peers.bin"
+
+        private const val NANOS_PER_MILLI = 1_000_000L
 
         private val loadLock = Mutex()
 
@@ -193,6 +212,11 @@ class TransferLabServices private constructor(
                     // failure, and the screen shows this message.
                     lastLoadError = e.message ?: "The Android Keystore identity is not available."
                     FluxShareResult.Failure(FluxShareError.SecurityFailure)
+                } catch (e: KeystoreIntegrityException) {
+                    // Same rule for the integrity key: the tag must come from
+                    // the Keystore, so the screen shows why it did not.
+                    lastLoadError = e.message ?: "The Android Keystore integrity key is not available."
+                    FluxShareResult.Failure(FluxShareError.SecurityFailure)
                 } catch (e: Exception) {
                     lastLoadError = "${e.javaClass.simpleName}: ${e.message}"
                     FluxShareResult.Failure(FluxShareError.SecurityFailure)
@@ -200,7 +224,19 @@ class TransferLabServices private constructor(
             }
         }
 
+        /**
+         * Builds the singletons and records how long each step took.
+         *
+         * The numbers go to the screen log only; nothing here waits, retries or
+         * changes behaviour based on them.
+         */
         private suspend fun create(context: Context): TransferLabServices {
+            val started = System.nanoTime()
+            val timings = mutableListOf<String>()
+            fun step(name: String, millis: Long) {
+                timings += "Startup $name: $millis ms"
+            }
+            fun since(mark: Long): Long = (System.nanoTime() - mark) / NANOS_PER_MILLI
             val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
             val identityFile = File(context.filesDir, IDENTITY_FILE)
             val trustFile = File(context.filesDir, TRUST_FILE)
@@ -223,15 +259,40 @@ class TransferLabServices private constructor(
                 is FluxShareResult.Success -> loaded.value
                 is FluxShareResult.Failure -> throw loaded.error
             }
+            step("Keystore open", store.lastOpenMillis)
+            step("identity load/create", store.lastLoadMillis)
             if (migrated) {
                 preferences.edit().putBoolean(KEY_KEYSTORE_IDENTITY, true).apply()
             }
+
+            // The key is loaded in the constructor, so a broken Keystore fails
+            // here, before any pairing.
+            val integrityStarted = System.nanoTime()
+            val protector = AndroidKeystoreIntegrityProtector()
+            step("HMAC key load", since(integrityStarted))
+
+            // Reading now makes a tamper reset visible on the screen at startup,
+            // before the tester tries to connect.
+            val trustStarted = System.nanoTime()
+            val trustStore = FilePeerTrustStore(trustFile.toPath(), protector)
+            trustStore.trustedPeers()
+            val trustResetReason = trustStore.takeResetReason()
+            step("trust store load", since(trustStarted))
+
+            val sslStarted = System.nanoTime()
+            val sslContext = DefaultSessionSecurity.createSslContext(identity)
+            step("SSLContext creation", since(sslStarted))
+            step("total", since(started))
+
             return TransferLabServices(
                 identity = identity,
-                trustStore = FilePeerTrustStore(trustFile.toPath()),
+                trustStore = trustStore,
                 pairing = PairingGate(),
                 identityCreated = store.createdOnLastLoad,
                 identityMigrated = migrated,
+                trustResetReason = trustResetReason,
+                startupTimings = timings.toList(),
+                sslContext = sslContext,
             )
         }
     }

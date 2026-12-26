@@ -110,9 +110,16 @@ which is safe.
 - On Android the file is `trusted-peers.bin` in the app-private `context.filesDir`
 (`TransferLabServices`). It is never written to shared storage, and fingerprints
 or device ids are never logged.
-- Tamper protection with a Keystore key is planned for M5b. Until then the file
-relies on app-private storage and owner-only (`rw-------`) permissions where the
-file system supports them.
+- Format version 2 appends a 32-byte HMAC-SHA256 tag over every earlier byte,
+from an `IntegrityProtector`; the tag is compared with `MessageDigest.isEqual`.
+A version 2 file whose tag is missing or wrong, a truncated file, and an
+oversized file all take the corrupt path above and set `resetReason`, so the UI
+can say the list failed verification and was reset. A version 1 file loads once,
+then is rewritten as version 2. Without a protector the format stays version 1.
+- On Android the key lives in the Android Keystore
+(`AndroidKeystoreIntegrityProtector`, `KEY_ALGORITHM_HMAC_SHA256`, not
+exportable, no StrongBox), so the tag cannot be forged from a file copy alone.
+App-private storage and owner-only (`rw-------`) permissions still apply.
 
 ### Pairing exchange (commit-reveal SAS)
 
@@ -229,8 +236,9 @@ aborts immediately, leaking the socket — so `establish`, `TlsChannel.close`,
 - TLS 1.2 has no encrypted handshake; certificates and `DeviceId` are visible to
   a passive attacker (the fingerprints are public anyway). TLS 1.3 is preferred
   whenever both peers support it.
-- Pins are persisted by `FilePeerTrustStore` in app-private storage, but the
-  file is not tamper-protected by a Keystore key yet; that is planned for M5b.
+- Pins are persisted by `FilePeerTrustStore` in app-private storage with an
+  HMAC-SHA256 tag from an Android Keystore key. That catches an edited file; it
+  does not stop malware that can ask the Keystore itself to sign.
 - The JVM identity file is protected by a password the caller supplies and by
   file permissions, not by hardware.
 - A blocked transport *write* cannot be cancelled by coroutine cancellation; the

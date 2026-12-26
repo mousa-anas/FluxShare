@@ -260,9 +260,12 @@ fun TransferLabScreen(onClose: () -> Unit) {
                     "This Device ID and fingerprint change only on reinstall or clear data.",
                 )
                 append(
-                    "Trust store: trusted-peers.bin in app-private storage; " +
+                    "Trust store: trusted-peers.bin in app-private storage, " +
+                        "tagged with an HMAC key from the Android Keystore; " +
                         "pairing survives an app restart.",
                 )
+                loaded.value.startupTimings.forEach { line -> append(line) }
+                loaded.value.trustResetReason?.let { reason -> append(reason) }
             }
 
             is FluxShareResult.Failure -> append(
@@ -523,8 +526,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 receiveState.result = "Stopped"
                 throw e
             } catch (e: Exception) {
-                append("Receive failed: ${tDescribe(e)}")
-                if (receiveState.result.isEmpty()) {
+                                        append("Receive failed: ${tDescribe(e)}")
+                        if (e is FluxShareError.PeerIdentityChanged) append(tIdentityChangedLine(e))
+                        if (receiveState.result.isEmpty()) {
                     receiveState.result = "FAILED: ${tErrorText(e)}"
                 }
             } finally {
@@ -693,8 +697,9 @@ fun TransferLabScreen(onClose: () -> Unit) {
                 }
                 throw e
             } catch (e: Exception) {
-                append("Send failed: ${tDescribe(e)}")
-                if (sendState.result.isEmpty()) {
+                                    append("Send failed: ${tDescribe(e)}")
+                    if (e is FluxShareError.PeerIdentityChanged) append(tIdentityChangedLine(e))
+                    if (sendState.result.isEmpty()) {
                     sendState.result = "FAILED: ${tErrorText(e)}"
                 }
             } finally {
@@ -796,6 +801,13 @@ fun TransferLabScreen(onClose: () -> Unit) {
 
         // ------------------------------------------------------ trusted devices
         Text(text = "Trusted devices", style = MaterialTheme.typography.titleSmall)
+        if (ready != null && ready.trustResetReason != null) {
+            Text(
+                text = ready.trustResetReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         if (ready == null) {
             Text("Loading...", style = MaterialTheme.typography.bodySmall)
         } else {
@@ -1703,8 +1715,6 @@ private fun environmentLines(): List<String> {
             engine.supportedProtocols.joinToString(", ")
         lines += "SSLContext \"TLS\" enabled cipher suites: " +
             engine.enabledCipherSuites.joinToString(", ")
-        lines += "Negotiated TLS protocol/cipher: not shown. Reading it needs a " +
-            "change in :security, which this task does not make."
     } catch (e: Exception) {
         lines += "Could not read the TLS defaults: ${tDescribe(e)}"
     }
@@ -1751,7 +1761,8 @@ private fun tErrorText(error: Throwable): String = when (error) {
             "or the exchange timed out."
 
     is FluxShareError.PeerIdentityChanged ->
-        "That device now presents a different certificate. Pair again."
+        "This device's identity changed (reinstalled, or possibly someone else). " +
+            "To continue, forget the device in \"Trusted devices\" and pair again."
     is FluxShareError.StorageUnavailable ->
         "Storage failed: check the destination folder and its permission."
     is FluxShareError.ProtocolViolation -> error.message ?: "Protocol violation."
@@ -1761,6 +1772,18 @@ private fun tErrorText(error: Throwable): String = when (error) {
 
 private fun tDescribe(error: Throwable): String =
     "${error.javaClass.simpleName}: ${error.message}"
+
+/**
+ * A separate log line for a changed peer identity.
+ *
+ * The pin was compared before any pairing message was sent, so the session was
+ * refused and the old pin is still in place; the line names the device so the
+ * tester knows which entry to forget.
+ */
+private fun tIdentityChangedLine(error: FluxShareError.PeerIdentityChanged): String =
+    "Peer identity changed for ${error.deviceId.value}: the connection was refused " +
+        "and the pinned fingerprint was kept. Forget that device in \"Trusted devices\" " +
+        "and pair again."
 
 /** Keeps scanned text on one short log line: no huge blobs, no line breaks. */
 private fun tOneLine(text: String, limit: Int): String =

@@ -77,11 +77,24 @@ class AndroidKeystoreIdentityStore(
     var createdOnLastLoad: Boolean = false
         private set
 
+    /** Milliseconds the last [loadOrCreate] spent opening the Keystore. */
+    @Volatile
+    var lastOpenMillis: Long = 0L
+        private set
+
+    /** Milliseconds the last [loadOrCreate] spent reading or creating the identity. */
+    @Volatile
+    var lastLoadMillis: Long = 0L
+        private set
+
     override suspend fun loadOrCreate(): FluxShareResult<DeviceIdentity> =
         withContext(ioDispatcher) {
             mutex.withLock {
                 cached?.let { return@withContext FluxShareResult.Success(it) }
+                val openStarted = System.nanoTime()
                 val store = openKeyStore()
+                lastOpenMillis = (System.nanoTime() - openStarted) / NANOS_PER_MILLI
+                val loadStarted = System.nanoTime()
                 val stored = try {
                     existing(store)
                 } catch (e: CancellationException) {
@@ -107,6 +120,7 @@ class AndroidKeystoreIdentityStore(
                     )
                 }
                 createdOnLastLoad = stored == null
+                lastLoadMillis = (System.nanoTime() - loadStarted) / NANOS_PER_MILLI
                 cached = identity
                 FluxShareResult.Success(identity)
             }
@@ -196,5 +210,7 @@ class AndroidKeystoreIdentityStore(
         private const val CURVE = "secp256r1"
 
         private const val P256_FIELD_BITS = 256
+
+        private const val NANOS_PER_MILLI = 1_000_000L
     }
 }
